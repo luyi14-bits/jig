@@ -1,6 +1,6 @@
 # Jig 框架对比技术报告
 
-> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/sdk/python/LICENSE)。
 
 > **版本**: Alpha 0.2 | **日期**: 2026-07-22 | **类型**: 自研框架 vs 开源竞品
 

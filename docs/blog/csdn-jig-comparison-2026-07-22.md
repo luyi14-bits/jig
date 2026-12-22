@@ -6,7 +6,7 @@ date: 2026-07-22
 
 # 2026 Agent 框架选型指南 — LangGraph vs CrewAI vs PydanticAI vs Jig
 
-> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/sdk/python/LICENSE)。
 
 > 四个框架，四种设计哲学。没有绝对最好的，只有最合适的。本文从安全、编排、记忆、成本、扩展性五个维度横评，帮你选对框架。
 

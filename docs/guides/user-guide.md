@@ -9,7 +9,7 @@
 在虚拟环境中执行以下命令，安装 Python SDK、命令行和两个可选的本机服务。
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m pip install -e ".[server]"
 jig --list
@@ -65,4 +65,4 @@ print(response.json()["result"])
 
 ## 许可
 
-本项目当前版本以 [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/luyi14-bits/jig/blob/python/LICENSE) 提供源码，许可标识为 `LicenseRef-MITNC-1.0`。
+本项目当前版本以 [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/luyi14-bits/jig/blob/sdk/python/LICENSE) 提供源码，许可标识为 `LicenseRef-MITNC-1.0`。

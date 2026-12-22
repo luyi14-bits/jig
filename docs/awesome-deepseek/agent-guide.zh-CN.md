@@ -5,7 +5,7 @@
 先在没有提供方密钥的环境中安装 SDK，检查内置角色并运行本地演示。
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m pip install -e .
 jig --list

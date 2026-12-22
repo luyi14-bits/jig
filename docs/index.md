@@ -24,4 +24,4 @@ Version 0.7.0 bundles 11 skills. The default workflow uses four of them for requ
 
 ## License
 
-The current source is available under [MITNC-1.0 (MIT + NO CLAUDE)](https://github.com/luyi14-bits/jig/blob/python/LICENSE). The package license expression is `LicenseRef-MITNC-1.0`. See section 2 for exclusions.
+The current source is available under [MITNC-1.0 (MIT + NO CLAUDE)](https://github.com/luyi14-bits/jig/blob/sdk/python/LICENSE). The package license expression is `LicenseRef-MITNC-1.0`. See section 2 for exclusions.

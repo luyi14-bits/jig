@@ -5,7 +5,7 @@ Use Python 3.10 or later. These instructions target the 0.7.0 source tree. The d
 ## Install from the Python branch
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m venv .venv
 ```

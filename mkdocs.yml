@@ -3,7 +3,7 @@ site_description: Python agent pipelines, skill definitions and tool policy chec
 site_url: https://luyi14-bits.github.io/jig
 repo_url: https://github.com/luyi14-bits/jig
 repo_name: luyi14-bits/jig
-edit_uri: edit/python/docs/
+edit_uri: edit/sdk/python/docs/
 
 theme:
   name: material

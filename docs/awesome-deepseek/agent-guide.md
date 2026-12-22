@@ -5,7 +5,7 @@
 Install the Python SDK and try the bundled roles without credentials first.
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m pip install -e .
 jig --list

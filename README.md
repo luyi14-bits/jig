@@ -8,12 +8,14 @@ Jig runs role-based AI workflows from Python, a terminal or a local HTTP service
 
 [0.7.0 联调验收](docs/reports/integration-0.7.0.md) · [中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
 
+This is the `sdk/python` branch. The [Rust core and SDK](https://github.com/luyi14-bits/jig/tree/main) live on `main`. Open Python pull requests against `sdk/python`.
+
 ## Quick start
 
 Use Python 3.10 or later. These commands install the current GitHub version.
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m venv .venv
 # Activate with .venv\Scripts\Activate.ps1 in PowerShell or source .venv/bin/activate on POSIX.

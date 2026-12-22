@@ -8,7 +8,7 @@ updated: 2026-07-23
 
 # Jig — 唯一自带"事前拦截"安全门禁的多 Agent 编排框架
 
-> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/sdk/python/LICENSE)。
 
 > 不是又一个 LangGraph 克隆。ToolGuard 在工具执行前拦截——所有竞品都做不到。
 

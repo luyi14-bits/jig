@@ -1,9 +1,9 @@
 # Quick start
 
-Use Python 3.10 or later in a virtual environment. To try the version documented here, install the repository’s `python` branch.
+Use Python 3.10 or later in a virtual environment. To try the version documented here, install the repository’s `sdk/python` branch.
 
 ```bash
-git clone --branch python https://github.com/luyi14-bits/jig.git
+git clone --branch sdk/python https://github.com/luyi14-bits/jig.git
 cd jig
 python -m pip install -e .
 jig --list
