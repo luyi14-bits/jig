@@ -1,0 +1,13 @@
+/target/
+**/target/
+**/node_modules/
+**/dist/
+**/.jig/
+**/.jig-state/
+.env
+.env.*
+*.log
+*.tmp
+*.pdb
+*.exe
+*.dll

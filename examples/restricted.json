@@ -1,0 +1,8 @@
+{
+  "deny": ["MCP", "A2A"],
+  "require_approval": ["Read"],
+  "allow_by_role": {
+    "Luyi14-pm-mentor": ["Read", "List"]
+  },
+  "model_origins": ["http://127.0.0.1:8080"]
+}
