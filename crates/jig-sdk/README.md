@@ -1,8 +1,10 @@
-# Jig SDK 0.11.0
+# Jig SDK 0.12.0
 
 把工具执行权限保留在宿主应用中。Agent 提交动作，Jig 检查角色、工具、具体资源和参数，决定立即执行、等待审批或拒绝。所有模型与框架都可以由宿主自行选择。
 
 Python 和 TypeScript 用户可使用[语言 SDK 和独立宿主](../../docs/sdk-protocol.md)。原生 Rust 应用可以直接调用此库。`Status::code()` 和 `Error::code()` 分别提供稳定的状态名和错误码。
+
+在 Windows 上用 `sandbox` 特性启用 [`sandbox::run_script`](src/sandbox.rs) 和 [`sandbox::backend`](src/sandbox.rs)。选择 `Runtime::Python` 或 `Runtime::Node`，传入可信解释器、脚本和只读文件清单。执行结果带本次的待审列表。使用方式及权限详见[脚本隔离](../../docs/sandbox.md#python-和-nodejs-脚本)。
 
 ## 最小接入
 

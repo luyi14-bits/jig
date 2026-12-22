@@ -1,6 +1,6 @@
 [package]
 name = "jig-sdk-host"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Private stdio bridge to the Jig pre-execution firewall"
@@ -9,7 +9,7 @@ repository = "https://github.com/luyi14-bits/jig"
 publish = false
 
 [dependencies]
-jig-sdk = { path = "../jig-sdk" }
+jig-sdk = { path = "../jig-sdk", features = ["sandbox"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

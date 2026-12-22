@@ -4,13 +4,15 @@
 
 在已有的 Agent 应用中嵌入 Jig，保留自己的模型、任务编排和界面。宿主控制身份、工作区和服务凭据。Jig 在工具执行前校验请求，敏感操作等待独立审批。
 
-**0.11.0 支持 Rust、Python 和 TypeScript。** [Python](https://github.com/luyi14-bits/jig/tree/sdk/python/sdk) 和 [TypeScript](https://github.com/luyi14-bits/jig/tree/sdk/typescript) 通过私有子进程复用同一套 Rust 决策和审批逻辑。先构建 `cargo build --release --locked -p jig-sdk-host`，再按[接入和实测指南](docs/sdk-protocol.md)配置宿主路径。两套 SDK 都提供工具分发和 MCP `tools/call` 适配器。
+**0.12.0 支持隔离运行 Python 和 Node.js Agent。** 在 Windows 上用 `host.run_isolated(...)` 或 `host.runIsolated(...)` 启动独立脚本。Jig 在脚本开始前限制文件访问、联网和子进程。脚本只能提交待审请求，宿主批准后才能调用工具。[隔离接入和实测范围](docs/sandbox.md#python-和-nodejs-脚本)
+
+**三种语言共享授权逻辑。** [Python](https://github.com/luyi14-bits/jig/tree/sdk/python/sdk) 和 [TypeScript](https://github.com/luyi14-bits/jig/tree/sdk/typescript) 通过私有子进程复用同一套 Rust 决策和审批逻辑。先构建 `cargo build --release --locked -p jig-sdk-host`，再按[接入和实测指南](docs/sdk-protocol.md)配置宿主路径。两套 SDK 都提供工具分发和 MCP `tools/call` 适配器。
 
 **[Rust SDK](crates/jig-sdk/README.md)** 可以直接嵌入已有应用。默认构建无需内置工作流、角色库、模型客户端、Web 服务或桌面程序。用 `cargo run --locked --example custom_sdk` 即可在内存中体验一次审批和拒绝。加上 `-- --approve-demo` 可验证仅批准一次的执行路径。
 
 **Windows 进程隔离。** 对能直接调用系统的本地 Agent，使用 `Sandbox::run` 创建低权限进程。Agent 直接访问工作区或派生进程时由 Windows 限制。需要读取文件、请求写入或委派远端时，Agent 通过专用管道与宿主通信。
 
-[受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.11 跨语言验收](docs/sdk-protocol.md#验收与复现)
+[受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.12 跨语言验收](docs/sdk-protocol.md#验收与复现)
 
 默认分支 `main` 维护 Rust 核心和 `jig-sdk-host`。[`sdk/python`](https://github.com/luyi14-bits/jig/tree/sdk/python) 中的 `sdk/` 目录是 Python SDK，根目录保留 0.7 工作流项目。[`sdk/typescript`](https://github.com/luyi14-bits/jig/tree/sdk/typescript) 维护 Node.js SDK。
 
@@ -19,7 +21,8 @@
 | 要保护的对象 | 接入方式 | 能验证的边界 |
 | --- | --- | --- |
 | 应用自己的角色、资源和工具 | [`jig_sdk::Firewall`](crates/jig-sdk/README.md) | 宿主绑定角色并注册执行函数。每次提交检查工具和具体资源，自定义工具可额外启用隔离进程通道 |
-| Python 或 Node.js 的工具回调和 MCP 调用 | [0.11 语言 SDK](docs/sdk-protocol.md) | 在工具回调前检查并等待审批。宿主必须保管原始客户端，不向 Agent 暴露其他执行入口 |
+| Python 或 Node.js 的工具回调和 MCP 调用 | [0.12 语言 SDK](docs/sdk-protocol.md) | 在工具回调前检查并等待审批。宿主必须保管原始客户端，不向 Agent 暴露其他执行入口 |
+| 独立 Python 或 Node.js 脚本 | [隔离启动](docs/sandbox.md#python-和-nodejs-脚本) | 在 Windows 受限进程中加载脚本和指定文件副本。可信宿主掌管账号和审批权限 |
 | 模型生成的工具调用 | `Guard::execute` | 检查传入的具体请求，由 Jig 负责执行 |
 | 已由宿主隔离的 Agent | `jig intercept ROLE` | 固定角色和工具参数，逐行返回决策与结果 |
 | 可能直接调用 Windows API 的独立程序 | `Sandbox::run` 或 `jig sandbox ROLE -- EXE` | 从进程创建时设置系统权限，启动失败时停止 |
@@ -82,7 +85,7 @@ $job = & $jig --root $work.FullName --pause coding run "Plan a small release" | 
 
 ## 源码和验证
 
-本分支的 Rust SDK、语言宿主和 CLI 为 0.11.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。旧版 Python 工作流使用独立的 API 和存储格式，请单独建工作区。
+本分支的 Rust SDK、语言宿主和 CLI 为 0.12.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。旧版 Python 工作流使用独立的 API 和存储格式，请单独建工作区。
 
 ```powershell
 cargo fmt --all -- --check

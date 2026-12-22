@@ -2,6 +2,9 @@
 //! A successful launch always uses an LPAC token and a single-process job.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod runtime;
+pub use runtime::{Runtime, run_script};
+
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -138,6 +141,8 @@ impl Drop for Profile {
 /// Never edit the ACL on the user's executable, workspace or profile tree.
 struct Stage {
     path: PathBuf,
+    cwd: PathBuf,
+    interpreter: bool,
     active: bool,
 }
 impl Stage {
@@ -172,7 +177,12 @@ impl Stage {
                 "create private image directory",
             )?;
         }
-        Ok(Self { path, active: true })
+        Ok(Self {
+            cwd: path.clone(),
+            interpreter: false,
+            path,
+            active: true,
+        })
     }
     fn image(&self) -> PathBuf {
         self.path.join("agent.exe")
@@ -198,18 +208,30 @@ impl Stage {
         if !self.active {
             return Ok(());
         }
-        for path in [self.image(), self.path.clone()] {
-            let result = if path == self.path {
-                fs::remove_dir(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            if let Err(e) = result
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err("Sandbox: could not remove the isolated executable".into());
-            }
+        // Only this newly created, protected directory belongs to the run.
+        // Resolve it again after the job has stopped. Never follow a replaced root.
+        use std::os::windows::fs::MetadataExt;
+        let dir = self
+            .path
+            .canonicalize()
+            .map_err(|_| "Sandbox: missing staging area")?;
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| "Sandbox: missing temp root")?;
+        let basename = self.path.file_name().ok_or("Sandbox: invalid image root")?;
+        let meta = self
+            .path
+            .symlink_metadata()
+            .map_err(|_| "Sandbox: missing image metadata")?;
+        if !dir.is_absolute()
+            || dir != parent.join(basename)
+            || !basename.to_string_lossy().starts_with("jig-image-")
+            || !meta.is_dir()
+            || meta.file_attributes() & 0x400 != 0
+        {
+            return Err("Sandbox: staging root changed".into());
         }
+        fs::remove_dir_all(dir).map_err(|_| "Sandbox: cannot remove private image")?;
         self.active = false;
         Ok(())
     }
@@ -490,6 +512,12 @@ fn check_lpac(token: &OwnedHandle, profile: &Profile) -> Result<(), String> {
     Ok(())
 }
 
+// DeriveCapabilitySidsFromName("registryRead") on Windows. This is the only
+// extra SID allowed for interpreter bootstrap, including Winsock initialization.
+// Network capabilities are deliberately absent. Native EXEs retain zero capabilities.
+const REGISTRY_READ: &str = "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681";
+const GROUP_ENABLED: u32 = 4;
+
 struct Process {
     process: OwnedHandle,
     thread: OwnedHandle,
@@ -500,7 +528,7 @@ impl Process {
         self.process.as_raw_handle()
     }
 
-    fn verify(&self, profile: &Profile) -> Result<(), String> {
+    fn verify(&self, profile: &Profile, expected: Option<&Local>) -> Result<(), String> {
         let mut token = null_mut();
         // SAFETY: Process and job handles are held until after verification.
         // Token variable-length records are kept in aligned storage for their entire use.
@@ -562,8 +590,17 @@ impl Process {
                 "verify capabilities",
             )?;
             // TOKEN_GROUPS starts with a DWORD count even if there are zero entries.
-            if len < 4 || *data.as_ptr().cast::<u32>() != 0 {
+            if len < 4 || *data.as_ptr().cast::<u32>() != u32::from(expected.is_some()) {
                 return Err("Sandbox: unexpected capabilities".into());
+            }
+            if let Some(sid) = expected {
+                if (len as usize) < size_of::<TOKEN_GROUPS>() {
+                    return Err("Sandbox: truncated capabilities".into());
+                }
+                let entry = (*data.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0];
+                if EqualSid(entry.Sid, sid.0) == 0 || entry.Attributes & GROUP_ENABLED == 0 {
+                    return Err("Sandbox: unexpected script capability".into());
+                }
             }
         }
         Ok(())
@@ -604,10 +641,31 @@ fn spawn(stage: &Stage, profile: &Profile, args: &[&str]) -> Result<(Process, Fi
     ];
     let job = job()?;
     let jobs = [job.as_raw_handle()];
-    let capabilities = SECURITY_CAPABILITIES {
+    let bootstrap = if stage.interpreter {
+        let mut sid = null_mut();
+        // SAFETY: convert the fixed system capability SID. The owned allocation
+        // stays live through process creation and verification of the actual token.
+        unsafe {
+            check(
+                ConvertStringSidToSidW(wide(REGISTRY_READ).as_ptr(), &mut sid),
+                "resolve registryRead capability",
+            )?;
+        }
+        Some(Local(sid))
+    } else {
+        None
+    };
+    let mut entry = SID_AND_ATTRIBUTES::default();
+    let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,
         ..Default::default()
     };
+    if let Some(sid) = &bootstrap {
+        entry.Sid = sid.0;
+        entry.Attributes = GROUP_ENABLED;
+        capabilities.Capabilities = &mut entry;
+        capabilities.CapabilityCount = 1;
+    }
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let no_children = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     let mut attrs = Attributes::new(5)?;
@@ -654,7 +712,7 @@ fn spawn(stage: &Stage, profile: &Profile, args: &[&str]) -> Result<(Process, Fi
                 1,
                 creation_flags,
                 env.as_ptr().cast(),
-                wide(&stage.path).as_ptr(),
+                wide(&stage.cwd).as_ptr(),
                 &start.StartupInfo,
                 &mut info,
             ),
@@ -668,7 +726,7 @@ fn spawn(stage: &Stage, profile: &Profile, args: &[&str]) -> Result<(Process, Fi
     };
     drop(attrs);
     drop((stdin, stdout, stderr));
-    child.verify(profile)?;
+    child.verify(profile, bootstrap.as_ref())?;
     Ok((child, requests, reply))
 }
 

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod wire;
 
+use jig_sdk::sandbox::{self, Runtime};
 use jig_sdk::{Access, Action, Error, Firewall, Outcome, Policy, Review, Value};
 use serde::Deserialize;
 use serde_json::json;
@@ -30,6 +31,13 @@ struct Input {
     tool: String,
     resource: String,
     args: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dependency {
+    source: PathBuf,
+    target: String,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +71,16 @@ enum Request {
         ticket: String,
     },
     Pending {},
+    Capabilities {},
+    Isolate {
+        role: String,
+        runtime: String,
+        executable: PathBuf,
+        script: PathBuf,
+        args: Vec<String>,
+        files: Vec<Dependency>,
+        timeout_secs: u64,
+    },
     ReplacePolicy {
         grants: Vec<Grant>,
     },
@@ -78,6 +96,10 @@ fn parse(frame: Value) -> Result<Request, ()> {
     if !frame["op"].is_string()
         || frame.get("capacity").is_some_and(Value::is_null)
         || frame.get("receipt_dir").is_some_and(Value::is_null)
+        || frame
+            .get("files")
+            .and_then(Value::as_array)
+            .is_some_and(|files| files.iter().any(|file| !file.is_object()))
         || frame.get("action").is_some_and(|v| !v.is_object())
         || frame
             .get("grants")
@@ -179,6 +201,41 @@ fn dispatch(host: &Firewall, request: Request) -> Result<Value, Error> {
         Request::ReplacePolicy { grants } => {
             host.replace_policy(policy(grants)?)?;
             json!({"status":"updated"})
+        }
+        Request::Capabilities {} => match sandbox::backend() {
+            Some(name) => {
+                json!({"status":"capabilities","backend":name,"runtimes":["python","node"]})
+            }
+            None => json!({"status":"capabilities","backend":"unsupported","runtimes":[]}),
+        },
+        Request::Isolate {
+            role,
+            runtime,
+            executable,
+            script,
+            args,
+            files,
+            timeout_secs,
+        } => {
+            let agent = host.bind(&role)?;
+            let runtime = match runtime.as_str() {
+                "python" => Runtime::Python,
+                "node" => Runtime::Node,
+                _ => return Err(Error::IsolationFailed),
+            };
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let files: Vec<_> = files.into_iter().map(|f| (f.source, f.target)).collect();
+            let report = sandbox::run_script(
+                &agent,
+                runtime,
+                &executable,
+                &script,
+                &args,
+                &files,
+                timeout_secs,
+            )?;
+            json!({"status":"isolated","isolation":report.process.isolation,"exit_code":report.process.exit_code,
+                "requests":report.process.requests,"reviews":report.reviews.into_iter().map(review).collect::<Vec<_>>()})
         }
         Request::Close {} => json!({"status":"closed"}),
         Request::Init { .. } => return Err(Error::Unavailable),
