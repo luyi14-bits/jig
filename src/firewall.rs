@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 use uuid::Uuid;
@@ -58,11 +61,9 @@ impl Policy {
             .require_approval
             .iter()
             .chain(self.allow_by_role.values().flatten());
-        if self
-            .deny
-            .iter()
-            .any(|name| name != "Model" && !AVAILABLE.contains(&name.as_str()))
-            || action_tools.any(|name| !AVAILABLE.contains(&name.as_str()))
+        if self.deny.iter().any(|name| {
+            !matches!(name.as_str(), "Model" | "Sandbox") && !AVAILABLE.contains(&name.as_str())
+        }) || action_tools.any(|name| !AVAILABLE.contains(&name.as_str()))
         {
             return Err("Unknown or unsupported tool in policy".into());
         }
@@ -441,6 +442,10 @@ impl Guard {
     }
 
     fn lock(&self) -> Result<File, String> {
+        self.lock_for(None)
+    }
+
+    fn lock_for(&self, cancelled: Option<&AtomicBool>) -> Result<File, String> {
         state_child(&self.state, true)?;
         state_child(&self.state.join("pending"), true)?;
         let path = self.state.join("guard.lock");
@@ -452,7 +457,28 @@ impl Guard {
             .truncate(false)
             .open(path)
             .map_err(error)?;
-        file.lock().map_err(error)?;
+        if let Some(cancelled) = cancelled {
+            let started = std::time::Instant::now();
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("Request channel cancelled".into());
+                }
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if started.elapsed() < std::time::Duration::from_secs(1) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    _ => return Err("Guard is busy, no action dispatched".into()),
+                }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Request channel cancelled".into());
+            }
+        } else {
+            file.lock().map_err(error)?;
+        }
         Ok(file)
     }
 
@@ -465,7 +491,9 @@ impl Guard {
             name if skills::find(name).is_some() => name,
             _ => "<unknown>",
         };
-        let tool = if action.tool == "Model" || AVAILABLE.contains(&action.tool.as_str()) {
+        let tool = if matches!(action.tool.as_str(), "Model" | "Sandbox")
+            || AVAILABLE.contains(&action.tool.as_str())
+        {
             action.tool.as_str()
         } else {
             "<unknown>"
@@ -506,9 +534,22 @@ impl Guard {
 
     /// The optional identifier is only a workflow binding, never an approval.
     pub fn execute(&self, a: &Action, session: Option<&str>) -> Result<Outcome, String> {
-        let lock = self.lock()?;
+        self.execute_from(a, session, None)
+    }
+
+    pub(crate) fn execute_from(
+        &self,
+        a: &Action,
+        session: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Outcome, String> {
+        let lock = self.lock_for(cancelled)?;
         let id = Uuid::new_v4().simple().to_string();
-        match self.inspect(a) {
+        let inspection = self.inspect(a);
+        if cancelled.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Err("Request channel cancelled".into());
+        }
+        match inspection {
             Err(e) => self.record(a, &id, "denied", &e, Value::Null),
             Ok(false) => self.dispatch(a, &id, lock),
             Ok(true) => {
@@ -744,7 +785,14 @@ impl Guard {
 
     /// Preserve refusals made before dispatch (for example, an unadvertised tool).
     pub fn reject_input(&self, role: &str) -> Result<Outcome, String> {
-        let _lock = self.lock()?;
+        self.reject_from(role, None)
+    }
+    pub(crate) fn reject_from(
+        &self,
+        role: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Outcome, String> {
+        let _lock = self.lock_for(cancelled)?;
         let action = Action {
             role: role.into(),
             tool: String::new(),
@@ -772,6 +820,26 @@ impl Guard {
             "denied",
             "Tool request rejected before dispatch",
         )
+    }
+
+    /// Only the trusted host can request confinement. Agent tools never launch processes.
+    pub(crate) fn sandbox_event(&self, role: &str, id: &str, status: &str) -> Result<(), String> {
+        let _lock = self.lock_for(Some(&AtomicBool::new(false)))?;
+        let action = Action {
+            role: role.into(),
+            tool: "Sandbox".into(),
+            args: Value::Null,
+        };
+        if self.policy.deny.contains("Sandbox") || skills::find(role).is_none() {
+            self.append(&action, id, "denied", "Sandbox launch denied by policy")?;
+            return Err("Sandbox launch denied by policy".into());
+        }
+        let message = match status {
+            "authorized" => "Host requested a restricted launch",
+            "executed" => "Isolated process exited successfully",
+            _ => "Isolation unavailable or agent failed",
+        };
+        self.append(&action, id, status, message)
     }
 
     /// Only the engine can supply the transport. No public 'send anyhow' path.

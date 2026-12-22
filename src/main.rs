@@ -5,7 +5,7 @@ use jig::firewall::{Action, Guard, Outcome, Policy};
 use serde_json::{Value, json};
 use std::{
     env,
-    io::{self, BufRead, Read, Write},
+    io::{self, Read},
     net::TcpListener,
     path::PathBuf,
     process::ExitCode,
@@ -16,6 +16,8 @@ Intercept before they act.
 
 jig [--root DIR] [--policy FILE] [--peer NAME=URL] COMMAND
 
+  sandbox ROLE -- EXE [ARGS...]    Run an isolated Windows agent (absolute .exe)
+  --sandbox-timeout SECONDS         Set before sandbox, default 60, maximum 600
   intercept ROLE             Guard a stream of {tool,args} JSON lines as one fixed role
   check ROLE TOOL JSON       Inspect a request without performing it
   act ROLE TOOL JSON         Execute only when policy permits it
@@ -84,52 +86,6 @@ fn run_output(run: RunResult) -> Result<u8, String> {
     Ok(status)
 }
 
-/// Assign roles outside the untrusted stream. Do not accept operator commands,
-/// callback addresses, or an "approved" flag as substitutes for a decision.
-fn intercept(guard: &Guard, role: &str) -> Result<u8, String> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        tool: String,
-        args: Value,
-    }
-    jig::skills::find(role).ok_or("Unknown agent role")?;
-    let mut input = io::stdin().lock();
-    let mut out = io::stdout().lock();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = input
-            .by_ref()
-            .take(524289)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| "Cannot read request")?;
-        if read == 0 {
-            break;
-        }
-        let request = serde_json::from_slice::<Request>(&line);
-        let response = match request {
-            Ok(request) if read <= 524288 => guard.execute(
-                &Action {
-                    role: role.into(),
-                    tool: request.tool,
-                    args: request.args,
-                },
-                None,
-            )?,
-            _ => guard.reject_input(role)?,
-        };
-        serde_json::to_writer(&mut out, &response).map_err(|_| "Cannot deliver outcome")?;
-        out.write_all(b"\n")
-            .and_then(|_| out.flush())
-            .map_err(|_| "Cannot deliver outcome")?;
-        if read > 524288 {
-            return Err("Oversized frame, stream closed".into());
-        }
-    }
-    Ok(0)
-}
-
 fn start() -> Result<u8, String> {
     let mut args = env::args().skip(1).peekable();
     let mut root = PathBuf::from(".");
@@ -137,6 +93,7 @@ fn start() -> Result<u8, String> {
     let mut peers = vec![];
     let mut options = RunOptions::default();
     let mut stream = false;
+    let mut sandbox_timeout = 60u64;
     let mut read_option = |arg: &str, value: String| -> Result<(), String> {
         match arg {
             "--root" => root = PathBuf::from(value),
@@ -167,6 +124,13 @@ fn start() -> Result<u8, String> {
             }
             "--root" | "--policy" | "--peer" | "--pause" | "--scope" | "--threshold" => {
                 read_option(&arg, args.next().ok_or("Option requires a value")?)?;
+            }
+            "--sandbox-timeout" => {
+                sandbox_timeout = args
+                    .next()
+                    .ok_or("Missing sandbox timeout")?
+                    .parse()
+                    .map_err(|_| "Invalid sandbox timeout")?;
             }
             "--live" => options.live = true,
             "--tools" => options.tools = true,
@@ -216,7 +180,18 @@ fn start() -> Result<u8, String> {
         Engine::new(guard.clone(), options)
     };
     match argv.as_slice() {
-        ["intercept", role] => intercept(&guard, role),
+        ["intercept", role] => {
+            jig::channel::serve(&guard, role, io::stdin().lock(), io::stdout().lock(), None)?;
+            Ok(0)
+        }
+        ["sandbox", role, "--", program, rest @ ..] => {
+            let result = jig::sandbox::Sandbox::new(guard.clone(), role)?
+                .timeout_secs(sandbox_timeout)?
+                .run(std::path::Path::new(program), rest)?;
+            let code = if result.exit_code == 0 { 0 } else { 1 };
+            output(result)?;
+            Ok(code)
+        }
         [cmd @ ("act" | "check"), ..] => {
             let request = match &argv[1..] {
                 ["-"] => parse_json::<Action>(&stdin_text()?)?,

@@ -1,5 +1,7 @@
 # 执行前检查与授权边界
 
+需要限制 Agent 直接调用系统时，先从[受限进程入口](sandbox.md)启动它。以下说明适用于交给 Jig 的具体工具请求。
+
 `Guard` 负责检查和执行。工具请求来自模型、标准输入、桌面或服务端时，最终都进入同一份角色与参数校验。模型请求另经 `Guard::model_call` 检查。外部协议的发送函数只在库内可见。
 
 ```text
@@ -38,7 +40,7 @@
     cargo run --locked -- --policy examples/restricted.json intercept Luyi14-pm-mentor
 ```
 
-* `deny` 禁止指定动作，支持 `Model`。`require_approval` 对指定工具追加审批。
+* `deny` 禁止指定动作，支持 `Model` 和仅宿主可用的 `Sandbox`。`require_approval` 对指定工具追加审批。
 * `allow_by_role` 只收紧列出的角色。空数组关闭该角色的全部工具。未列出的角色保留默认能力。
 * `model_origins` 使用规范化的协议、主机和可选端口，不含路径和尾部斜杠。空数组禁止所有模型地址。省略时使用宿主指定的受支持地址。
 * 未知字段、工具或角色都会使配置加载失败。策略在创建 Guard 时读入。更改后重建宿主进程，审批时也传入同一份或更严格的策略与可信对端。

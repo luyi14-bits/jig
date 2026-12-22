@@ -1,12 +1,24 @@
-# Jig · Rust
+# Jig · Rust 安全 SDK
 
 **The first pre-execution Agent Firewall. Intercept before they act.**
 
-让 Agent 把工具请求交给 Jig。宿主指定身份、工作区和可访问的服务，Jig 在打开文件、发起模型请求或连接远程工具之前检查权限。遇到敏感动作，操作员能看清将要发生什么，并在执行前叫停。
+在已有的 Agent 应用中嵌入 Jig，保留自己的模型、任务编排和界面。宿主控制身份、工作区和服务凭据。Jig 在工具执行前校验请求，敏感操作等待独立审批。
 
-[执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [验收记录](docs/verification.md)
+**0.9.0 新增 Windows 进程隔离。** 对能直接调用系统的本地 Agent，使用 `Sandbox::run` 创建低权限进程。Agent 直接访问工作区或派生进程时由 Windows 限制。需要读取文件、请求写入或委派远端时，Agent 通过专用管道与宿主通信。
 
-## 先看一次拦截
+[受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.9 验收](docs/sandbox.md#验收与复现)
+
+## 先选接入方式
+
+| 要保护的对象 | 接入方式 | 能验证的边界 |
+| --- | --- | --- |
+| 模型生成的工具调用 | `Guard::execute` | 检查传入的具体请求，由 Jig 负责执行 |
+| 已由宿主隔离的 Agent | `jig intercept ROLE` | 固定角色和工具参数，逐行返回决策与结果 |
+| 可能直接调用 Windows API 的独立程序 | `Sandbox::run` 或 `jig sandbox ROLE -- EXE` | 从进程创建时设置系统权限，启动失败时停止 |
+
+Windows 开发者可在源码目录运行 `cargo run --release --locked --example sandbox`。示例会启动一个受限程序，完成授权读取，拒绝一次写入并核实文件没有创建。详见[隔离示例](examples/sandbox.rs)。
+
+## 先看一次工具拦截
 
 在安装了 Rust 的机器上使用 PowerShell。Windows 便携包用户可直接将 `$jig` 指向解压后的 `jig.exe`，从创建临时目录开始。
 
@@ -46,7 +58,7 @@ Get-Content (Join-Path $work.FullName note.txt)
 
 管道只接受 `tool` 和 `args`。调用方传入 `role`、`approved` 或审批命令会被拒绝。读取每条响应的 `status`，只有 `executed` 表示工具已经成功返回。禁止在应用里收到拒绝、超时或不确定结果后绕过 Jig 自行执行。需要写文件、调用 MCP 或委派 A2A 时，先配置操作员复核流程。
 
-**防护范围**仅涵盖交给 Jig 的操作。请从 Agent 手中移除原始文件、网络和命令执行能力。将操作员权限、状态目录以及模型与对端凭据保留在可信宿主中。Jig 无法拦截其他进程直接发起的系统调用。
+**防护范围**取决于接入入口。单独使用 `intercept` 或 `Guard` 时，开发者仍需隔离原始系统权限。`sandbox` 在 Windows 上为新启动的独立程序增加系统级限制。它不会接管已有进程、其他应用或远端服务。请把操作员权限、状态目录以及模型与对端凭据留在可信宿主中。
 
 ## 运行带审批的工作流
 
@@ -62,13 +74,13 @@ $job = & $jig --root $work.FullName --pause coding run "Plan a small release" | 
 
 ## 源码和验证
 
-本分支为 0.8.0 的原生 Rust 实现。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
+本分支的 Rust SDK 和 CLI 为 0.9.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked --example embedded
 ```
 
-默认测试使用临时目录和回环服务。另有两项显式启用的[真实模型与官方 SDK 测试](docs/verification.md)。本分支采用 [MITNC-1.0](LICENSE)。
+默认测试使用临时目录和回环服务，Windows 上还会实际启动受限测试程序。[0.9.0 验收](docs/sandbox.md#验收与复现)覆盖普通和隔离启动对照。另有两项显式启用的[真实模型与官方 SDK 测试](docs/verification.md)。本分支采用 [MITNC-1.0](LICENSE)。

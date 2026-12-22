@@ -1552,11 +1552,12 @@ dependencies = [
 
 [[package]]
 name = "jig"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jig-isolation",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1576,6 +1577,14 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
+]
+
+[[package]]
+name = "jig-isolation"
+version = "0.9.0"
+dependencies = [
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
