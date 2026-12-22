@@ -1,0 +1,25 @@
+[package]
+name = "jig-sdk"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.89"
+description = "An embeddable pre-execution firewall for host-defined tools"
+license-file = "../../LICENSE"
+repository = "https://github.com/luyi14-bits/jig"
+publish = false
+
+[features]
+default = []
+sandbox = ["dep:jig-isolation", "dep:serde"]
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+jig-isolation = { path = "../jig-isolation", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

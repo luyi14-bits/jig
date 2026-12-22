@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/jig-isolation"]
+members = ["crates/jig-isolation", "crates/jig-sdk"]
 exclude = ["desktop/src-tauri"]
 resolver = "3"
 
 [package]
 name = "jig"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A pre-execution Agent Firewall with guarded workflows, tools and peer delegation"
@@ -14,6 +14,7 @@ repository = "https://github.com/luyi14-bits/jig"
 publish = false
 
 [dependencies]
+jig-sdk = { path = "crates/jig-sdk", features = ["sandbox"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

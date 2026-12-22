@@ -4,14 +4,17 @@
 
 在已有的 Agent 应用中嵌入 Jig，保留自己的模型、任务编排和界面。宿主控制身份、工作区和服务凭据。Jig 在工具执行前校验请求，敏感操作等待独立审批。
 
-**0.9.0 新增 Windows 进程隔离。** 对能直接调用系统的本地 Agent，使用 `Sandbox::run` 创建低权限进程。Agent 直接访问工作区或派生进程时由 Windows 限制。需要读取文件、请求写入或委派远端时，Agent 通过专用管道与宿主通信。
+**0.10.0 提供独立的 [jig-sdk](crates/jig-sdk/README.md)。** 自定义角色、工具和资源权限。默认构建无需内置工作流、角色库、模型客户端、Web 服务或桌面程序。用 `cargo run --locked --example custom_sdk` 即可在内存中体验一次审批和拒绝。加上 `-- --approve-demo` 可验证仅批准一次的执行路径。
 
-[受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.9 验收](docs/sandbox.md#验收与复现)
+**Windows 进程隔离。** 对能直接调用系统的本地 Agent，使用 `Sandbox::run` 创建低权限进程。Agent 直接访问工作区或派生进程时由 Windows 限制。需要读取文件、请求写入或委派远端时，Agent 通过专用管道与宿主通信。
+
+[受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.10 验收](crates/jig-sdk/README.md#验收)
 
 ## 先选接入方式
 
 | 要保护的对象 | 接入方式 | 能验证的边界 |
 | --- | --- | --- |
+| 应用自己的角色、资源和工具 | [`jig_sdk::Firewall`](crates/jig-sdk/README.md) | 宿主绑定角色并注册执行函数。每次提交检查工具和具体资源，自定义工具可额外启用隔离进程通道 |
 | 模型生成的工具调用 | `Guard::execute` | 检查传入的具体请求，由 Jig 负责执行 |
 | 已由宿主隔离的 Agent | `jig intercept ROLE` | 固定角色和工具参数，逐行返回决策与结果 |
 | 可能直接调用 Windows API 的独立程序 | `Sandbox::run` 或 `jig sandbox ROLE -- EXE` | 从进程创建时设置系统权限，启动失败时停止 |
@@ -74,12 +77,13 @@ $job = & $jig --root $work.FullName --pause coding run "Plan a small release" | 
 
 ## 源码和验证
 
-本分支的 Rust SDK 和 CLI 为 0.9.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
+本分支的 Rust SDK 和 CLI 为 0.10.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --locked
+cargo test --workspace --locked
+cargo test --locked -p jig-sdk --no-default-features
 cargo run --locked --example embedded
 ```
 
