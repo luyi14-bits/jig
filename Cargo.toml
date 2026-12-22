@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/jig-isolation", "crates/jig-sdk"]
+members = ["crates/jig-isolation", "crates/jig-sdk", "crates/jig-sdk-host"]
 exclude = ["desktop/src-tauri"]
 resolver = "3"
 
 [package]
 name = "jig"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A pre-execution Agent Firewall with guarded workflows, tools and peer delegation"

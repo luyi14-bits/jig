@@ -1,6 +1,8 @@
-# Jig SDK 0.10.0
+# Jig SDK 0.11.0
 
 把工具执行权限保留在宿主应用中。Agent 提交动作，Jig 检查角色、工具、具体资源和参数，决定立即执行、等待审批或拒绝。所有模型与框架都可以由宿主自行选择。
+
+Python 和 TypeScript 用户可使用[语言 SDK 和独立宿主](../../docs/sdk-protocol.md)。原生 Rust 应用可以直接调用此库。`Status::code()` 和 `Error::code()` 分别提供稳定的状态名和错误码。
 
 ## 最小接入
 
@@ -97,7 +99,9 @@ cargo test --locked -p jig-sdk --features sandbox
 cargo tree --locked -p jig-sdk --no-default-features -e normal --depth 1
 ```
 
-2026-12-22 在 Windows 11 x64 验证了独立 SDK 默认配置的 22 项测试。启用沙箱后另有 5 项测试通过，包括 3 项真实进程测试。完整 Rust 工作区本轮共 88 项测试通过，另有 7 项桌面原生层回归通过。
+0.11 的[跨语言验收](../../docs/sdk-protocol.md#验收与复现)增加了三种语言共用的决策用例和子进程协议测试。
+
+0.10 于 2026-12-22 在 Windows 11 x64 验证了独立 SDK 默认配置的 22 项测试。启用沙箱后另有 5 项测试通过，包括 3 项真实进程测试。当时的 Rust 工作区共 88 项测试通过，另有 7 项桌面原生层回归通过。
 
 验收通过宿主计数器、独立进程、临时文件和实际受限子进程检查执行次数。覆盖资源越权、校验失败、审批中取消、策略撤销、并发重试、回调异常、重启去重，以及隔离通道的身份伪造和超时。可查阅[执行契约](tests/contract.rs)、[生命周期](tests/lifecycle.rs)和[隔离进程测试](tests/sandbox.rs)。
 

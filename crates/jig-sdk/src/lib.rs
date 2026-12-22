@@ -96,6 +96,23 @@ pub enum Status {
     Failed,
 }
 
+impl Status {
+    /// Stable state names shared with the language bindings.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Validating => "validating",
+            Self::Pending => "pending",
+            Self::Executing => "executing",
+            Self::Executed => "executed",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 type Validate = dyn Fn(&Action) -> Result<(), String> + Send + Sync;
 type Execute = dyn Fn(&Action) -> Result<Value, String> + Send + Sync;
 struct Tool {

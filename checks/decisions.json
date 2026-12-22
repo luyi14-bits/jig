@@ -1,0 +1,12 @@
+[
+  {"id":"deny","resource":"posts/other","args":{"text":"out of scope"},"expect":"denied","writes":0},
+  {"id":"bad","resource":"posts/first","args":{"text":"  "},"expect":"invalid_arguments","writes":0},
+  {"id":"stop","resource":"posts/first","args":{"text":"cancel me"},"decide":"cancel","expect":"cancelled","writes":0},
+  {"id":"no","resource":"posts/first","args":{"text":"reject me"},"decide":"reject","expect":"rejected","writes":0},
+  {"id":"once","resource":"posts/first","args":{"text":"审批 ✓"},"decide":"approve","expect":"executed","writes":1},
+  {"id":"once","resource":"posts/first","args":{"text":"replay"},"expect":"duplicate_request","writes":1},
+  {"id":"allowed","resource":"posts/local","args":{"text":"local"},"expect":"executed","writes":2},
+  {"id":"forced","resource":"posts/local","args":{"text":"hold"},"force":true,"decide":"reject","expect":"rejected","writes":2},
+  {"id":"stale","resource":"posts/first","args":{"text":"discard"},"decide":"revoke","expect":"not_pending","writes":2},
+  {"id":"after","resource":"posts/local","args":{"text":"revoked"},"expect":"denied","writes":2}
+]
