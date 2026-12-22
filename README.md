@@ -1,11 +1,15 @@
 # Jig for Python
 
-**[Jig SDK 0.11.0](sdk/README.md)** embeds the pre-execution Agent Firewall in an
+**[Jig SDK 0.12.0](sdk/README.md)** embeds the pre-execution Agent Firewall in an
 existing Python application. Install with `python -m pip install ./sdk` and point
 `JIG_SDK_HOST` to the matching [Rust host on main](https://github.com/luyi14-bits/jig/tree/main).
 The [dispatcher](sdk/examples/dispatcher.py) and [MCP adapter](sdk/examples/mcp_client.py)
 show where to place the gate before calling a tool. Python 3.10+, no Python runtime
 dependencies. The Rust executable is installed separately.
+
+On Windows the trusted host can [launch an isolated Python or Node.js script](sdk/examples/isolation.py).
+Its direct system access is restricted before the script starts. Guest tool requests
+always require separate approval. See [the isolation guide](sdk/README.md#run-an-isolated-script).
 
 ## Jig-ToolGuard 0.7.0
 

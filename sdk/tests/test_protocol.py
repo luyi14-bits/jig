@@ -6,14 +6,18 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from jig_sdk import Action, Firewall, Grant, JigError, Tool
+from jig_sdk import Action, Capabilities, Firewall, Grant, JigError, Tool
 
 ACTION = {"tool": "draft", "resource": "posts/first", "args": {"value": 1}}
-READY = {"v": 1, "seq": 1, "event": "result", "status": "ready", "version": "0.11.0"}
+READY = {"v": 1, "seq": 1, "event": "result", "status": "ready", "version": "0.12.0"}
 VALIDATE = {"v": 1, "seq": 2, "event": "validate", "action": ACTION}
 EXECUTE = dict(VALIDATE, event="execute")
 DONE = {"v": 1, "seq": 2, "event": "result", "status": "executed", "output": "ok"}
 RULE = Grant("editor", "draft", "posts/first", "allow")
+SCRIPT = os.path.abspath("example.py")
+ITEM = {"role": "editor", "request_id": "one", "ticket": "t", "revision": 1, "action": ACTION}
+ISOLATED = {"v": 1, "seq": 2, "event": "result", "status": "isolated",
+            "isolation": "windows-lpac", "requests": 1, "exit_code": 0, "reviews": [ITEM]}
 
 
 def line(frame):
@@ -124,6 +128,88 @@ class Protocol(unittest.TestCase):
         done = success.bind("editor").submit("x", Action(**ACTION))
         self.assertEqual(done.status, "executed")
         self.assertIsNone(done.output)
+
+    def test_capabilities_never_accept_unsupported_claims(self):
+        response = {"v": 1, "seq": 2, "event": "result", "status": "capabilities",
+                    "backend": "unsupported", "runtimes": []}
+        self.assertEqual(self.make(response).capabilities(), Capabilities("unsupported", ()))
+        for frame in (dict(response, runtimes=["python"]), dict(response, backend="windows-lpac"),
+                      dict(response, backend="unknown"), dict(response, extra=True), EXECUTE):
+            with self.subTest(frame=frame), self.assertRaisesRegex(JigError, "^protocol_error$"):
+                self.make(frame).capabilities()
+
+    def test_guests_never_dispatch_and_cannot_invent_a_ticket(self):
+        second = dict(ITEM, request_id="two", ticket="s")
+        for frames in (
+            [EXECUTE], [VALIDATE, EXECUTE], [VALIDATE, DONE], [ISOLATED],
+            [dict(VALIDATE, action=dict(ACTION, resource="wrong"))],
+            [dict(VALIDATE, action=dict(ACTION, extra="x"))],
+            [VALIDATE, dict(ISOLATED, exit_code=True)],
+            [VALIDATE, dict(ISOLATED, exit_code=2**32)],
+            [VALIDATE, dict(ISOLATED, requests=0)],
+            [VALIDATE, dict(ISOLATED, requests=129)],
+            [VALIDATE, dict(ISOLATED, isolation="unsandboxed")],
+            [VALIDATE, dict(ISOLATED, extra=True)],
+            [VALIDATE, dict(ISOLATED, requests=2, reviews=[ITEM, second])],
+            [VALIDATE, VALIDATE, dict(ISOLATED, requests=2, reviews=[ITEM, dict(second, ticket="t")])],
+            [VALIDATE, VALIDATE, dict(ISOLATED, requests=2, reviews=[ITEM, dict(second, request_id="one")])],
+            [VALIDATE] * 129,
+        ):
+            with self.subTest(last=frames[-1]):
+                h = self.make(*frames)
+                with self.assertRaisesRegex(JigError, "^protocol_error$"):
+                    h.run_isolated("editor", SCRIPT)
+                with self.assertRaisesRegex(JigError, "^unavailable$"):
+                    h.pending()
+        self.assertEqual(self.calls, [])
+
+    def test_substituted_guest_review_closes_channel(self):
+        for changes in (
+            {"role": "reader"}, {"request_id": "../bad"}, {"ticket": ""}, {"revision": 2},
+            {"revision": True}, {"extra": "x"}, {"action": dict(ACTION, args={"value": True})},
+            {"action": dict(ACTION, resource="posts/other")},
+        ):
+            with self.subTest(changes=changes):
+                h = self.make(VALIDATE, dict(ISOLATED, reviews=[dict(ITEM, **changes)]))
+                with self.assertRaisesRegex(JigError, "^protocol_error$"):
+                    h.run_isolated("editor", SCRIPT)
+        self.assertEqual(self.calls, [])
+
+    def test_multiple_proposals_require_independent_successful_validation(self):
+        item2 = dict(ITEM, request_id="two", ticket="s", action=dict(ACTION, args="other"))
+        validate2 = dict(VALIDATE, action=item2["action"])
+        batch = dict(ISOLATED, requests=2, reviews=[item2, ITEM])
+        h = self.make(VALIDATE, validate2, batch,
+                      dict(VALIDATE, seq=3), dict(EXECUTE, seq=3), dict(DONE, seq=3))
+        report = h.run_isolated("editor", SCRIPT)
+        self.assertEqual([r.ticket for r in report.reviews], ["s", "t"])
+        self.assertFalse(self.calls)
+        self.assertEqual(h.approve("t").output, "ok")
+        self.assertEqual(len(self.calls), 1)
+        for validator in (lambda a: False, lambda a: a.args.update(value=2) or True):
+            h = self.make(VALIDATE, ISOLATED, validate=validator)
+            with self.assertRaisesRegex(JigError, "^protocol_error$"):
+                h.run_isolated("editor", SCRIPT)
+
+    def test_new_batch_must_not_overwrite_pending_review(self):
+        prior = {"v": 1, "seq": 2, "event": "result", "status": "pending", "ticket": "t"}
+        for changes in ({"ticket": "t", "request_id": "fresh"},
+                        {"ticket": "new", "request_id": "one"}):
+            h = self.make(VALIDATE, prior, dict(VALIDATE, seq=3),
+                          dict(ISOLATED, seq=3, reviews=[dict(ITEM, **changes)]))
+            h.bind("editor").request_review("one", Action(**ACTION))
+            with self.assertRaisesRegex(JigError, "^protocol_error$"):
+                h.run_isolated("editor", SCRIPT)
+        self.assertFalse(self.calls)
+
+    def test_launch_timeout_budget_is_local_to_one_operation(self):
+        h = self.make(dict(ISOLATED, requests=0, reviews=[]),
+                      {"v": 1, "seq": 3, "event": "result", "status": "pending_list", "reviews": []})
+        with patch("jig_sdk._wire.threading.Timer") as timer:
+            h.run_isolated("editor", SCRIPT, timeout_secs=600)
+            h.pending()
+            self.assertGreater(timer.call_args_list[0].args[0], 600)
+            self.assertEqual(timer.call_args_list[1].args[0], 30)
 
     def test_no_retry_after_dispatch(self):
         for last, expected in [(EXECUTE, "protocol_error"), (dict(DONE, output=42), "protocol_error"),

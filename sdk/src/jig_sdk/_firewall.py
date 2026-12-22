@@ -6,12 +6,13 @@ import json
 import os
 import threading
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Literal, Mapping
 
-from ._types import Action, Grant, JigError, Outcome, Review, Tool
+from ._isolation import Proposals, capabilities, launch_fields
+from ._types import Action, Capabilities, Grant, IsolationReport, JigError, Outcome, ReadOnlyFile, Review, Tool
 from ._wire import MAX_SEND, Channel, encode, require
 
-_VERSION = "0.11.0"
+_VERSION = "0.12.0"
 _STATES = {
     "validating", "pending", "executing", "executed", "rejected", "cancelled",
     "revoked", "expired", "failed",
@@ -144,6 +145,22 @@ class Firewall:
 
         return Agent(send, cancel)
 
+    def capabilities(self) -> Capabilities:
+        """Query isolation support in the connected Rust binary."""
+        return self._call("capabilities")
+
+    def run_isolated(
+        self, role: str, script: str | os.PathLike[str], *,
+        runtime: Literal["python", "node"] = "python",
+        executable: str | os.PathLike[str] | None = None,
+        args: Iterable[str] = (), files: Iterable[ReadOnlyFile] = (), timeout_secs: int = 10,
+    ) -> IsolationReport:
+        """Launch an isolated script. Inspect its exit and proposals before approval."""
+        if type(role) is not str or role not in self._roles:
+            raise JigError("unknown_role")
+        fields = launch_fields(runtime, script, executable, args, files, timeout_secs)
+        return self._call("isolate", role=role, **fields)
+
     def approve(self, ticket: str) -> Outcome:
         return self._call("approve", ticket=ticket)
 
@@ -207,8 +224,12 @@ class Firewall:
         checked: Action | None = None
         output: bytes | None = None
         header = {"v": 1, "seq": self._seq}
+        isolated = Proposals(data["role"]) if op == "isolate" else None
+        timeout = self._channel.timeout
+        if isolated is not None:
+            timeout = max(timeout, data["timeout_secs"] + 30.0)
         while True:
-            frame = self._channel.exchange(payload)
+            frame = self._channel.exchange(payload, timeout=timeout)
             require(all(type(frame.get(k)) is int and frame.pop(k) == v for k, v in header.items()))
             event = frame.pop("event", None)
             if event == "error":
@@ -221,6 +242,16 @@ class Firewall:
                 if op == "approve" and request:
                     self._tickets.pop(data["ticket"], None)
                 raise JigError(code)
+            if isolated is not None:
+                if event == "result":
+                    report = isolated.finish(frame, self._revision)
+                    self._register_reviews(report)
+                    return report
+                require(event == "validate" and set(frame) == {"action"})
+                self._channel.ensure_live()
+                ok = isolated.validate(frame["action"], self._tools, self._policy)
+                payload = encode({**header, "op": "validated", "ok": ok})
+                continue
             if event == "result":
                 return self._result(op, data, frame, request, validated, executed, output)
             require(event in ("validate", "execute") and set(frame) == {"action"})
@@ -257,6 +288,15 @@ class Firewall:
                 if output is None:
                     payload = encode({**header, "op": "completed", "ok": False, "output": None})
 
+    def _register_reviews(self, report: IsolationReport) -> None:
+        # Publish the whole batch only after checking for collisions with prior runs.
+        active = {(item.role, item.request_id) for item in self._tickets.values()}
+        pending = {}
+        for item in report.reviews:
+            require(item.ticket not in self._tickets and (item.role, item.request_id) not in active)
+            pending[item.ticket] = _Request(item.role, item.request_id, encode(_action(item.action)), True)
+        self._tickets.update(pending)
+
     def _review(self, row: Any) -> Review:
         require(type(row) is dict and set(row) == {
             "ticket", "role", "request_id", "revision", "action"
@@ -271,6 +311,9 @@ class Firewall:
     def _result(self, op: str, data: dict[str, Any], row: dict[str, Any],
                 req: _Request | None, valid: bool, executed: bool, output: bytes | None) -> Any:
         status = row.pop("status", None)
+        if op == "capabilities":
+            require(status == "capabilities")
+            return capabilities(row)
         if op in ("init", "replace_policy"):
             if op == "init":
                 require(status == "ready" and row == {"version": _VERSION})

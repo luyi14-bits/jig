@@ -6,6 +6,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import threading
 from typing import Any
 
@@ -83,11 +84,17 @@ class Channel:
         flags = 0
         if os.name == "nt":
             flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+        if os.name == "nt":
+            # Only the trusted Rust broker stages files here. The guest gets a
+            # distinct, isolated profile and never inherits this environment.
+            temp = os.path.abspath(tempfile.gettempdir())
+            env.update(TEMP=temp, TMP=temp)
         try:
             self.child = subprocess.Popen(
                 [path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=flags, shell=False,
-                env={k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ},
+                env=env,
             )
         except (ValueError, OSError):
             raise JigError("unavailable") from None
@@ -96,14 +103,14 @@ class Channel:
         if self.closed or self.child.poll() is not None:
             raise JigError("unavailable")
 
-    def exchange(self, payload: bytes) -> dict[str, Any]:
+    def exchange(self, payload: bytes, *, timeout: float | None = None) -> dict[str, Any]:
         self.ensure_live()
         require(len(payload) <= MAX_SEND)
         proc = self.child
         assert proc.stdin is not None and proc.stdout is not None
         # A wedged host must not leave the caller waiting indefinitely. The timer
         # covers pipe I/O only. Trusted application callbacks run on the caller.
-        timer = threading.Timer(self.timeout, proc.kill)
+        timer = threading.Timer(self.timeout if timeout is None else timeout, proc.kill)
         timer.daemon = True
         timer.start()
         try:
