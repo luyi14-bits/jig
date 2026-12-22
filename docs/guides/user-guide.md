@@ -1,117 +1,66 @@
 # Jig 用户指南
 
-> **版本**: Alpha 0.2 | **适用**: Python 3.10+
+适用于 0.6.5 和 Python 3.10 及以上版本。
 
----
+## 安装和验证
 
-## 快速开始
-
-### 安装
+在虚拟环境中执行以下命令，安装 Python SDK、命令行和两个可选的本机服务。
 
 ```bash
-pip install jig
-```
-
-或从源码安装：
-
-```bash
-git clone https://github.com/luyi14-bits/jig.git
+git clone --branch python https://github.com/luyi14-bits/jig.git
 cd jig
-pip install -e .
+python -m pip install -e ".[server]"
+jig --list
 ```
 
-### 配置
+使用默认目录时，列表包含 11 个技能。只需要 SDK 和命令行时，运行 `python -m pip install -e .` 即可。
 
-设置 DeepSeek API Key：
-
-```bash
-export JIG_API_KEY="sk-your-key-here"
-```
-
-### 最小示例
+## 跑一次四阶段任务
 
 ```python
 from jig import Jig
 
-# 5 行代码启动 SOP 管道
-app = Jig(skills_dir="./skills")
-result = app.run("做一个登录功能")
-print(result)
+app = Jig()
+print(app.run("分析用户登录需求"))
 ```
 
----
+对于简单请求，默认管道依次执行需求分析、规格拆解、实现和验收。在已有事件循环的应用中用 `await app.arun(prompt)`，两种入口都返回文本。
 
-## CLI 使用
+如果环境和 `.env` 中都没有 `DEEPSEEK_API_KEY`，程序会生成标有 `[Mock]` 的本地演示结果。需要真实响应时，通过密钥管理工具将该环境变量注入进程，再启动应用。提供方可能按请求计费。不要提交密钥或把它写进命令历史。
 
-### 查看所有可用 Agent
+## 自定义技能
+
+默认使用安装包或源码仓库附带的技能。可用环境变量 `JIG_SKILLS_DIR` 指定其他目录。显式传入 `Jig(skills_dir="...")` 或命令行参数 `--skill-dir` 优先级更高。自定义目录取代默认目录，如需运行默认管道，请保留四个必需的技能。只运行自定义角色时参考[单节点示例](building-agents.md)。
 
 ```bash
-python -m jig.cli.main --skill-dir skills --list
+jig --inspect Luyi14-pm-mentor
+jig --run "整理需求"
+jig --chat
 ```
 
-### 启动群聊模式
+输入 `exit` 退出交互模式。可用 `jig --help` 查看完整命令。
 
-```bash
-python run.py
+## 启动本机服务
+
+| 命令 | 地址 | 适用场景 |
+| --- | --- | --- |
+| `jig --server` | `http://127.0.0.1:8000` | 执行、状态查询、流式事件和指标 |
+| `jig --server-async` | `http://127.0.0.1:8001` | 仅执行与健康检查 |
+
+在一个终端运行 `jig --server-async`，然后在另一个终端运行以下代码。
+
+```python
+import httpx
+
+url = "http://127.0.0.1:8001"
+print(httpx.get(f"{url}/health").json())
+response = httpx.post(f"{url}/execute", json={"prompt": "整理需求"}, timeout=120)
+response.raise_for_status()
+print(response.json()["result"])
 ```
 
-### 审查 Agent 的完整 Prompt
+轻量服务通过 `POST /execute` 接收一个非空的 `prompt`，最长 102400 个字符。请求中传入 `skill_dir` 会返回 HTTP 422。技能目录由服务端通过环境变量或启动参数设置。两种服务的返回格式不同，详见各自的 `/docs`。
 
-```bash
-python -m jig.cli.main --skill-dir skills --inspect pm-mentor
-```
+## 许可
 
-### 挂载自定义 Skill
-
-```bash
-python run.py --attach my-custom-skill
-```
-
----
-
-## FastAPI 服务
-
-```bash
-python -m jig.server.app
-# POST /execute  — 运行管道
-# GET  /status   — 服务健康检查
-```
-
----
-
-## Skill 自定义
-
-Skill 是 Jig 的核心扩展机制。每个 Skill 是一个 `SKILL.md` 文件：
-
-```markdown
----
-name: my-agent
-description: "我的自定义 Agent"
-model: flash
-tags: [custom, utility]
----
-
-## 角色设定
-
-你是一个自定义 Agent...
-
-## 工作流程
-
-1. 接收用户需求
-2. 分析并执行
-3. 产出 HandoverPackage
-```
-
-将 `my-agent/SKILL.md` 放入 `skills/` 目录后，Jig 自动加载。
-
----
-
-## 架构概述
-
-```
-Jig
-├── Harness 层     — ToolGuard + LOOP SOP 门禁 + 全局约束
-├── Agent 层       — 13 个预设角色 + 自定义 Skill 映射
-├── 编排层         — 顺序/并行/层级调度 + 检查点 + 熔断
-└── 工具层         — MCP 客户端 + 缓存引擎 + 上下文分区 + 嵌入索引
-```
+本项目当前版本以 [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/luyi14-bits/jig/blob/python/LICENSE) 提供源码，许可标识为 `LicenseRef-MITNC-1.0`。

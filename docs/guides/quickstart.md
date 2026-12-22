@@ -1,40 +1,16 @@
-# Jig Quick Start
+# Run Jig
 
-## Install
-
-```bash
-pip install jig-toolguard
-```
-
-## Hello World
-
-```python
-from jig import Jig
-
-# Load skills and run
-app = Jig(skills_dir="./skills")
-result = app.run("帮我做个简单的加法")
-print(result)
-```
-
-## CLI
+After [installing Jig](installation.md), use the default skills to try one request.
 
 ```bash
-# List agents
 jig --list
-
-# Chat mode
-jig --chat
-
-# Run single prompt
-jig --run "帮我写个python脚本"
-
-# Eval
-jig eval dataset.json --report report.md
+jig --run "Summarize a booking request"
 ```
 
-## Next Steps
+Leave `DEEPSEEK_API_KEY` unset to run the local `[Mock]` demo. With a key configured, requests go to DeepSeek and may incur charges.
 
-- [CLI Reference](cli-reference.md)
-- [API Reference](api-reference.md)
-- [Best Practices](best-practices.md)
+For a complete example, see the [Python quick start](../quickstart.md). For interactive use, run `jig --chat` and type `exit` to leave.
+
+- [CLI reference](cli-reference.md)
+- [API reference](api-reference.md)
+- [Best practices](best-practices.md)

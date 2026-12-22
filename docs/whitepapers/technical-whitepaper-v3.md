@@ -1,5 +1,7 @@
 # Jig — Technical Whitepaper v3
 
+> **Historical edition.** This paper describes an earlier release. The current source is available under [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE).
+
 > **Version**: Alpha 0.2 · Framework Architecture Edition
 > **Date**: 2026-07-21 · **Type**: Framework Architecture Whitepaper
 > **Author**: Project Secretary (Luyi14-project-secretary)

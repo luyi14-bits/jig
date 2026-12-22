@@ -7,8 +7,6 @@ Supports interrupt/resume from any completed node.
 from __future__ import annotations
 import json
 import sqlite3
-import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -50,6 +48,41 @@ class SQLiteCheckpointStore:
             )
         """)
         self._conn.commit()
+
+    def pending_approvals(self) -> Dict[str, str]:
+        """Only report checkpoints that still need a decision."""
+        rows = self._conn.execute(
+            "SELECT session_id, json_extract(context, '$._approval.node') FROM checkpoints "
+            "WHERE json_extract(context, '$._approval.state') = 'pending'"
+        )
+        return dict(rows)
+
+    def decide(self, session_id: str, decision: str) -> Optional[str]:
+        """Atomically record the first decision, including across processes."""
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("Invalid approval decision")
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            saved = self.load(session_id)
+            approval = saved["context"].get("_approval") if saved else None
+            if not approval or approval.get("state") != "pending":
+                return None
+            approval["state"] = decision
+            self.save(session_id, saved)
+            return approval["node"]
+
+    def consume_approval(self, session_id: str, node: str, index: int) -> bool:
+        """Claim the approval once, before invoking the provider."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            saved = self.load(session_id)
+            if not saved or saved["current_node_idx"] != index:
+                return False
+            if saved["context"].get("_approval") != {"node": node, "state": "approved"}:
+                return False
+            del saved["context"]["_approval"]
+            self.save(session_id, saved)
+            return True
 
     def save(self, session_id: str, checkpoint: dict) -> None:
         now = datetime.now(timezone.utc).isoformat()

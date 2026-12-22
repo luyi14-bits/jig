@@ -7,25 +7,31 @@
 from __future__ import annotations
 import json
 import logging
-import os
+import asyncio
+import hashlib
+import re
+from contextlib import closing
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
+from filelock import FileLock, Timeout
+
 from ..adapters.streaming import StreamEvent
 
 from .checkpoint_store import SQLiteCheckpointStore
-from ..core.skill_def import AgentConfig, HandoverPackage, SOPNode
+from ..core.skill_def import HandoverPackage, SOPNode
 from ..core.agent_factory import AgentFactory, AgentExecutionError
 from ..adapters.model_provider import BaseModelProvider, DeepSeekProvider
 from ..core.skill_registry import SkillRegistry
 from .circuit_breaker import CircuitBreaker
-from .memory import MemoryRouter
+from .memory import LocalStore
 from ..adapters.cost_aware_router import CostAwareRouter, TokenBudget
 from ..adapters.mcp_client import ToolGuard
-from ..adapters.streaming import StreamManager
-from .loop_engine import LoopEngine, LoopConfig, ConvergenceDetector, QualityValidator
+from ..settings import settings
+from ..skill_paths import resolve_skills_dir
+from .loop_engine import QualityValidator
 
 logger = logging.getLogger(__name__)
 
@@ -50,269 +56,213 @@ class SOPRunner:
         result = runner.run(sop_tree, {"user_request": "..."})
     """
 
-    ESCALATE_STRATEGIES = ["model_upgrade", "role_upgrade", "manual"]
-
     def __init__(self, provider: Optional[BaseModelProvider] = None,
-                 max_retries: int = 3, checkpoint_dir: str = ""):
-        self._provider = provider or DeepSeekProvider(api_key=os.environ.get("DEEPSEEK_API_KEY", ""))
+                 max_retries: int = 3, checkpoint_dir: str = "", *,
+                 registry: Optional[SkillRegistry] = None, agent_factory=AgentFactory,
+                 skill_dir: str | None = None, default_model: str | None = None):
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
+        self._settings = settings
+        self._provider = provider
+        if self._provider is None and settings.api_key_configured:
+            self._provider = DeepSeekProvider(api_key=settings.deepseek_api_key)
+        self._default_model = default_model
         self._max_retries = max_retries
-        self._checkpoint_dir = Path(checkpoint_dir or ".sop_checkpoints")
+        self._checkpoint_dir = Path(checkpoint_dir or ".sop_checkpoints").resolve()
         self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        self._checkpoints: Dict[str, SOPCheckpoint] = {}
-        self._db_store = SQLiteCheckpointStore(".sop_checkpoints.db")
+        # Keep the original default SQLite location for existing async sessions.
+        self._db_path = (Path(".sop_checkpoints.db").resolve()
+                         if self._checkpoint_dir == Path(".sop_checkpoints").resolve()
+                         else self._checkpoint_dir / "checkpoints.db")
         self._breaker = CircuitBreaker(failure_threshold=10, recovery_timeout=5)
-        from .memory import LocalStore
-        self._memory = MemoryRouter(store=LocalStore(db_path=".jig_memory.db"))
+        self._memory_path = str(Path(".jig_memory.db").resolve())
         self._cost_router = CostAwareRouter(
             budget=TokenBudget(session_budget=100_000, monthly_budget=10_000_000),
         )
-        self._convergence = ConvergenceDetector(threshold=0.9)
         self._quality_validator = QualityValidator()
-        self._loop_engine = LoopEngine(config=LoopConfig(max_iterations=10))
-        self._hitl_pending: Dict[str, str] = {}  # session_id → node_name
-        from ..settings import settings as _jig_settings
-        self._settings = _jig_settings
-        self._skill_registry: Optional[SkillRegistry] = None
+        self._agent_factory = agent_factory
+        if registry is None:
+            registry = SkillRegistry()
+            registry.register_skill_dir(resolve_skills_dir(skill_dir))
+            registry.load_all()
+        self._skill_registry = registry
 
     def run(self, sop: SOPNode, context: Dict[str, Any], session_id: Optional[str] = None) -> HandoverPackage:
-        """执行 SOP 管道。"""
-        session_id = session_id or uuid.uuid4().hex[:12]
-        logger.info("SOPRunner 启动: session=%s, steps=%d", session_id, len(sop.sub_steps))
-
-        # 尝试从 checkpoint 恢复
-        checkpoint = self._load_checkpoint(session_id)
-        if checkpoint:
-            logger.info("从 checkpoint 恢复: session=%s, 节点=%d", session_id, checkpoint.current_node_idx)
-            context = checkpoint.context
-            start_idx = checkpoint.current_node_idx
-        else:
-            start_idx = 0
-            context["_session_id"] = session_id
-
-        prev_handover: Optional[HandoverPackage] = None
-        completed = checkpoint.completed_nodes if checkpoint else []
-
-        self._loop_engine._log_event("pipeline_start", "sop", {"session": session_id, "steps": len(sop.sub_steps)})
-
-        for idx in range(start_idx, len(sop.sub_steps)):
-            # LoopEngine 迭代上限检查
-            if self._loop_engine.iteration >= self._loop_engine.config.max_iterations:
-                logger.warning("LoopEngine 达到最大迭代次数: %d", self._loop_engine.config.max_iterations)
-                break
-            node = sop.sub_steps[idx]
-            logger.info("执行节点 %d/%d: %s", idx + 1, len(sop.sub_steps), node.name)
-
-            # 如果已从 checkpoint 完成，跳过
-            if node.name in completed:
-                logger.info("跳过已完成节点: %s", node.name)
-                continue
-
-            # HITL — 需人工审批的节点暂停
-            if node.requires_approval:
-                self._hitl_pending[session_id] = node.name
-                self._save_checkpoint(SOPCheckpoint(
-                    session_id=session_id,
-                    current_node_idx=idx,
-                    completed_nodes=list(completed),
-                    context=dict(context),
-                    timestamp=time.time(),
-                ))
-                logger.warning("HITL 暂停: session=%s node=%s, 等待 approve/reject", session_id, node.name)
-                return HandoverPackage(
-                    source_agent="SOPRunner",
-                    target_agent="",
-                    summary=f"HITL 暂停: {node.name}",
-                    artifacts={"session_id": session_id, "pending_node": node.name, "hitl": True},
-                    decisions=["HITL_PENDING"],
-                    confidence=1.0,
-                )
-
-            node_result = self._execute_with_retry(node, context, prev_handover, session_id, idx)
-            if node_result is None:
-                return HandoverPackage(
-                    source_agent="SOPRunner",
-                    target_agent="",
-                    summary=f"管道在节点 {node.name} 失败，已超过最大重试次数",
-                    artifacts={"session_id": session_id, "failed_at": node.name},
-                    decisions=["ESCLATED"],
-                    confidence=0.0,
-                )
-
-            prev_handover = node_result
-            completed.append(node.name)
-            # 写回节点输出到 context，供图模式/调用方读取真实结果
-            context[f"_node_output_{node.name}"] = node_result.summary
-
-            # 收敛检测 — 连续相似输出时提前终止
-            self._convergence.add_score(0.9)  # placeholder score
-            if self._convergence.is_converged():
-                logger.warning("收敛检测触发: 节点 %s 连续高相似度", node.name)
-                break
-
-            # 质量验证
-            passed, score, msg = self._quality_validator.validate(
-                prev_handover.summary, {"node": node.name, "session": session_id}
-            )
-            if not passed:
-                logger.warning("质量验证不通过: 节点 %s score=%.2f %s", node.name, score, msg)
-
-            # 保存 checkpoint
-            self._save_checkpoint(SOPCheckpoint(
-                session_id=session_id,
-                current_node_idx=idx + 1,
-                completed_nodes=list(completed),
-                context=dict(context),
-                timestamp=time.time(),
-            ))
-
-            # 保存执行记忆
-            try:
-                self._memory._store.save_session(session_id, {
-                    "agent": node.name, "content": node_result.summary[:500],
-                    "type": "execution_log", "timestamp": time.time(),
-                })
-            except Exception:
-                pass  # 记忆存储失败不阻塞管道
-
-        # 清理 checkpoint
-        self._cleanup_checkpoint(session_id)
-
-        return HandoverPackage(
-            source_agent="SOPRunner",
-            target_agent="",
-            summary=f"SOP 管道完成: {len(completed)}/{len(sop.sub_steps)} 个节点",
-            artifacts={"session_id": session_id, "completed_steps": completed, "context": context},
-            decisions=["PIPELINE_COMPLETED"],
-            confidence=0.9,
-        )
+        """Run the same state machine as arun and run_stream."""
+        for item in self._pipeline(sop, context, session_id):
+            if isinstance(item, HandoverPackage):
+                return item
+        raise RuntimeError("SOP ended without a terminal result")
 
     async def arun(self, sop: SOPNode, context: Dict[str, Any], session_id: Optional[str] = None) -> HandoverPackage:
-        """异步执行 SOP 管道 — Durable Execution 入口。
+        """Advance one step at a time, so cancellation cannot schedule later nodes."""
+        flow = self._pipeline(sop, context, session_id)
+        while True:
+            item = await asyncio.to_thread(next, flow, None)
+            if isinstance(item, HandoverPackage):
+                return item
+            if item is None:
+                raise RuntimeError("SOP ended without a terminal result")
 
-        与 run() 行为一致，但使用 SQLite checkpoint store 替代文件。
-        """
-        session_id = session_id or uuid.uuid4().hex[:12]
-        logger.info("SOPRunner.arun: session=%s, steps=%d", session_id, len(sop.sub_steps))
-
-        # 从 checkpoint 恢复
-        stored = self._db_store.load(session_id)
-        if stored:
-            start_idx = stored["current_node_idx"]
-            completed = set(stored["completed_nodes"])
-            context.update(stored["context"])
-            logger.info("恢复 checkpoint: session=%s idx=%d", session_id, start_idx)
-        else:
-            start_idx = 0
-            completed = set()
-
-        prev_handover = None
-        for idx in range(start_idx, len(sop.sub_steps)):
-            node = sop.sub_steps[idx]
-            logger.info("执行节点 %d/%d: %s", idx + 1, len(sop.sub_steps), node.name)
-
-            if node.name in completed:
+    def run_stream(self, sop: SOPNode, ctx: Dict, session_id: Optional[str] = None) -> Generator[str, None, None]:
+        """Emit node results and exactly one terminal SSE event."""
+        for item in self._pipeline(sop, ctx, session_id):
+            if isinstance(item, StreamEvent):
+                yield str(item)
                 continue
+            event = {"PIPELINE_COMPLETED": "done", "HITL_PENDING": "hitl_pending",
+                     "HITL_REJECTED": "hitl_rejected"}.get(item.decisions[0], "error")
+            data = {k: v for k, v in item.artifacts.items() if k != "context"}
+            yield str(StreamEvent(event, data))
 
-            import asyncio
-            node_result = await asyncio.to_thread(
-                self._execute_with_retry, node, context, prev_handover, session_id, idx
+    def _pipeline(self, sop: SOPNode, context: Dict[str, Any], session_id: str | None,
+                  *, resume_only: bool = False):
+        sid = session_id or uuid.uuid4().hex
+        # A stream can change worker thread between yields. Hold one process-wide
+        # session lock until the last checkpoint update, not during the final yield.
+        name = hashlib.sha256(sid.encode()).hexdigest()
+        lock = FileLock(self._checkpoint_dir / f"{name}.lock", thread_local=False)
+        try:
+            lock.acquire(timeout=0)
+        except Timeout as exc:
+            raise RuntimeError("SOP session already running") from exc
+        try:
+            cp = self._load_checkpoint(sid)
+            if resume_only and cp is None:
+                return
+            for item in self._steps(sop, context, sid, cp):
+                if isinstance(item, HandoverPackage):
+                    break
+                yield item
+        finally:
+            lock.release()
+        yield item
+
+    @staticmethod
+    def _ordered_nodes(node: SOPNode):
+        # A group gate has its own index, separate from any gated first child.
+        if node.sub_steps:
+            if node.requires_approval:
+                yield node
+            for child in node.sub_steps:
+                yield from SOPRunner._ordered_nodes(child)
+        elif node.skill_ref or node.requires_approval:
+            yield node
+
+    def _steps(self, sop: SOPNode, context: Dict[str, Any], sid: str, cp: SOPCheckpoint | None):
+        steps = list(self._ordered_nodes(sop))
+        plan = sop.model_dump_json()
+        start = cp.current_node_idx if cp else 0
+        completed = list(cp.completed_nodes) if cp else []
+        if cp:
+            saved = cp.context
+            if (saved.get("_plan", plan) != plan or not 0 <= start <= len(steps)
+                    or completed != [node.name for node in steps[:start] if not node.sub_steps]):
+                raise ValueError("Checkpoint does not match this SOP")
+            context.clear()
+            context.update(saved)
+            context.pop("_plan", None)
+        else:
+            # Approval and plan metadata only come from our checkpoint store.
+            context.pop("_approval", None)
+            context.pop("_plan", None)
+            context.pop("_mock", None)
+        context["_session_id"] = sid
+        previous = None
+
+        def checkpoint(index: int):
+            state = {k: v for k, v in context.items()
+                     if not k.startswith("_") or k in {"_prev_summary", "_approval", "_mock"}
+                     or k.startswith("_node_output_")}
+            state["_plan"] = plan
+            self._save_checkpoint(SOPCheckpoint(sid, index, list(completed), state, timestamp=time.time()))
+
+        def terminal(decision, summary, confidence=0.0, **details):
+            return HandoverPackage(
+                source_agent="SOPRunner", target_agent="", summary=summary,
+                decisions=[decision], confidence=confidence,
+                artifacts={"session_id": sid, "completed_steps": list(completed),
+                           "mock": context.get("_mock", False), **details},
             )
-            if node_result is None:
-                return HandoverPackage(
-                    source_agent="SOPRunner",
-                    target_agent="",
-                    summary=f"管道在节点 {node.name} 失败",
-                    artifacts={"session_id": session_id, "failed_at": node.name},
-                    decisions=["ESCLATED"],
-                    confidence=0.0,
-                )
 
-            prev_handover = node_result
-            completed.add(node.name)
-            # 写回节点输出到 context（与 run() 保持一致）
-            context[f"_node_output_{node.name}"] = node_result.summary
+        for idx in range(start, len(steps)):
+            node = steps[idx]
+            if node.requires_approval:
+                approval = context.pop("_approval", {})
+                if approval.get("node") != node.name or approval.get("state") == "pending":
+                    if not approval:
+                        context["_approval"] = {"node": node.name, "state": "pending"}
+                        checkpoint(idx)
+                    yield terminal("HITL_PENDING", f"HITL 暂停: {node.name}",
+                                   pending_node=node.name, hitl=True)
+                    return
+                if approval.get("state") == "rejected":
+                    self._cleanup_checkpoint(sid)
+                    yield terminal("HITL_REJECTED", f"HITL 拒绝: {node.name}", rejected_node=node.name)
+                    return
+                if approval.get("state") != "approved" or not self._consume_approval(sid, node.name, idx):
+                    raise ValueError("SOP approval is missing or already consumed")
 
-            # 保存 checkpoint
-            self._db_store.save(session_id, {
-                "current_node_idx": idx + 1,
-                "completed_nodes": list(completed),
-                "context": {k: v for k, v in context.items() if not k.startswith("_")},
-                "retry_count": 0,
-                "escalate_level": 0,
-            })
+            if node.sub_steps:
+                checkpoint(idx + 1)
+                continue
+            result = self._execute_with_retry(node, context, previous, sid, idx)
+            if result is None:
+                checkpoint(idx)
+                yield terminal("ESCALATED", f"管道在节点 {node.name} 失败", failed_at=node.name)
+                return
 
-        return HandoverPackage(
-            source_agent="SOPRunner",
-            target_agent="",
-            summary=f"SOP 管道完成: {len(completed)}/{len(sop.sub_steps)} 个节点",
-            artifacts={"session_id": session_id, "completed_steps": list(completed)},
-            decisions=["PIPELINE_COMPLETED"],
-            confidence=0.9,
-        )
+            previous = result
+            completed.append(node.name)
+            context[f"_node_output_{node.name}"] = result.summary
+            context["_prev_summary"] = result.summary
+            if result.artifacts.get("mock"):
+                context["_mock"] = True
+            passed, score, _ = self._quality_validator.validate(
+                result.summary, {"node": node.name, "session": sid}
+            )
+            if not passed:
+                logger.warning("节点 %s 质量评分 %.2f", node.name, score)
+            checkpoint(idx + 1)
+            try:
+                with closing(LocalStore(db_path=self._memory_path)) as memory:
+                    memory.save_session(sid, {
+                        "agent": node.name, "content": result.summary[:500],
+                        "type": "execution_log", "timestamp": time.time(),
+                    })
+            except Exception:
+                logger.warning("Execution log unavailable for session %s", sid)
+            yield StreamEvent("node_done", {"node": node.name, "idx": idx, "total": len(steps),
+                                            "summary": result.summary[:200], "session_id": sid})
+
+        self._cleanup_checkpoint(sid)
+        total = sum(not step.sub_steps for step in steps)
+        yield terminal("PIPELINE_COMPLETED", f"SOP 管道完成: {len(completed)}/{total} 个节点",
+                       0.4 if context.get("_mock") else 0.9, context=context,
+                       output=context.get("_prev_summary", ""))
 
     def _execute_with_retry(self, node: SOPNode, context: Dict,
                             prev_handover: Optional[HandoverPackage],
                             session_id: str, node_idx: int) -> Optional[HandoverPackage]:
-        """执行单个节点（含 retry + escalate）。"""
-        retry_count = 0
-        escalate_level = 0
-
-        # 创建 Agent
-        reg = SkillRegistry()
-        skill_dir = Path(self._settings.skills_dir) if hasattr(self, '_settings') and self._settings else Path("skills")
-        if skill_dir.exists():
-            reg.register_skill_dir(str(skill_dir))
-            reg.load_all()
-        else:
-            # 尝试从 settings 加载
-            from ..settings import settings
-            if hasattr(settings, 'skills_dir') and settings.skills_dir:
-                reg.register_skill_dir(str(settings.skills_dir))
-                reg.load_all()
-
-        skill_def = reg.get(node.skill_ref or "") if node.skill_ref else None
+        skill_def = self._skill_registry.get(node.skill_ref or "")
         if not skill_def:
-            logger.error("skill 未找到: %s", node.skill_ref)
+            logger.error("Skill 未找到: %s", node.skill_ref)
             return None
-
-        agent = AgentFactory.create_agent(skill_def)
-
-        while retry_count <= self._max_retries:
+        agent = self._agent_factory.create_agent(skill_def)
+        if prev_handover:
+            agent.receive_handover(prev_handover)
+        task = self._build_task(node, context, prev_handover)
+        retries = max(0, min(self._max_retries, node.max_retries))
+        for attempt in range(retries + 1):
             try:
-                if prev_handover:
-                    agent.receive_handover(prev_handover)
-
-                task = self._build_task(node, context, prev_handover)
-                result = self._call_agent(agent, task, escalate_level)
-
-                # 验证结果
-                if not result or not result.summary:
-                    raise AgentExecutionError("Agent 返回空结果")
-
-                logger.info("节点 %s 执行成功 (retry=%d)", node.name, retry_count)
-                return result
-
-            except (AgentExecutionError, Exception) as e:
-                failure_reason = str(e)
-                # ToolGuard 拦截是确定性失败，不重试，立即失败
-                if "ToolGuard 拦截" in failure_reason:
-                    logger.warning("节点 %s ToolGuard 拦截，立即失败: %s", node.name, failure_reason)
-                    return None
-                retry_count += 1
-                logger.warning("节点 %s 失败 (retry=%d/%d): %s", node.name, retry_count, self._max_retries, failure_reason)
-
-                # 失败原因注入上下文
-                context[f"_failure_{node.name}_{retry_count}"] = failure_reason
-
-                if retry_count > self._max_retries:
-                    # Escalate
-                    escalate_level = min(escalate_level + 1, len(self.ESCALATE_STRATEGIES) - 1)
-                    strategy = self.ESCALATE_STRATEGIES[escalate_level]
-                    logger.warning("节点 %s  escalate (level=%d, strategy=%s)", node.name, escalate_level, strategy)
-
-                    if escalate_level >= 2:
-                        return None  # 需要人工介入
-
+                return self._call_agent(agent, task, int(attempt > 0))
+            except AgentExecutionError as exc:
+                logger.warning("节点 %s 被阻止: %s", node.name, exc)
+                return None
+            except Exception as exc:
+                # Never copy a provider error or credential into the next prompt.
+                logger.warning("节点 %s 调用失败 (%d/%d): %s", node.name, attempt + 1,
+                               retries + 1, type(exc).__name__)
         return None
 
     def _build_task(self, node: SOPNode, context: Dict,
@@ -336,12 +286,6 @@ class SOPRunner:
         repo_map = context.get("repo_map")
         if repo_map:
             task += f"\n\n[代码库上下文]:\n{repo_map}"
-
-        # 注入失败原因
-        for key, value in context.items():
-            if key.startswith(f"_failure_{node.name}_"):
-                task += f"\n\n[上次执行失败]: {value}"
-                break
 
         return task
 
@@ -370,125 +314,105 @@ class SOPRunner:
                 )
 
     def _call_agent(self, agent, task: str, escalate_level: int) -> HandoverPackage:
-        """调用 Agent 执行任务（真实 LLM，失败时降级 Mock）。"""
+        """The offline demo is explicit. Configured provider failures are never simulated."""
+        self._check_toolguard(agent)
+        if self._provider is None:
+            return agent.prepare_handover(
+                target=agent.skill_name, summary=f"[Mock] {agent.skill_name} 离线演示（未配置 API Key）",
+                artifacts={"mock": True}, decisions=["OFFLINE_DEMO"], confidence=0.4,
+            )
         if not self._breaker.can_call():
             raise AgentExecutionError("熔断器 OPEN，拒绝调用")
-        # 前置校验 — 直接传播（不被 Mock 降级吞掉）
-        model = self._cost_router.route(task, forced_model="pro" if escalate_level >= 1 else "")
-        if not model:
+        forced = self._default_model or ("pro" if escalate_level else "")
+        grade = self._cost_router.route(task, forced_model=forced)
+        if not grade:
             raise AgentExecutionError("Token 预算超限，拒绝调用")
-        model_name = self._settings.pro_model if model == "pro" else self._settings.flash_model
-
-        # ToolGuard 检查 — 黑名单硬阻断 + 白名单告警
-        self._check_toolguard(agent)
-
+        model_name = self._settings.pro_model if grade == "pro" else self._settings.flash_model
+        if self._default_model and self._default_model not in {"flash", "pro"}:
+            model_name = self._default_model
+        elif not self._default_model and not isinstance(self._provider, DeepSeekProvider):
+            model_name = getattr(self._provider, "model_name", None) or model_name
+        messages = [
+            {"role": "system", "content": agent.config.role_preset},
+            {"role": "user", "content": task},
+        ]
         try:
-            system = agent.config.role_preset[:500] if hasattr(agent.config, 'role_preset') else ""
-
-            messages = [
-                {"role": "system", "content": system},
-                {"role": "user", "content": task},
-            ]
-
             response = self._provider.chat(messages, temperature=0.3, model=model_name)
-
-            if not response or not response.content:
-                raise AgentExecutionError("LLM 返回空响应")
-
-            self._breaker.record_success()
-            return agent.prepare_handover(
-                target=agent.skill_name,
-                summary=response.content[:500],
-                artifacts={"raw_response": response.content},
-                decisions=[f"EXECUTED_BY_{agent.skill_name}"],
-                confidence=0.85,
-            )
-        except Exception as e:
+            if response is None:
+                raise ValueError("Empty model response")
+        except Exception:
             self._breaker.record_failure()
-            error_str = str(e)
-            logger.warning("LLM 调用失败，降级 Mock: %s", error_str[:80])
-            mock = f"[Mock] {agent.skill_name} 分析结果 (未配置 API Key)"
-            return agent.prepare_handover(
-                target=agent.skill_name,
-                summary=mock[:500],
-                artifacts={"mock": True, "error": error_str},
-                decisions=[f"MOCK_{agent.skill_name}"],
-                confidence=0.4,
-            )
+            raise
+        usage = getattr(response, "usage", None)
+        if isinstance(usage, dict):
+            def token_count(key):
+                count = usage.get(key)
+                return count if isinstance(count, int) and count > 0 else 0
 
-    # ---- Checkpoint ----
+            tokens = token_count("total_tokens") or token_count("prompt_tokens") + token_count("completion_tokens")
+            self._cost_router.record_usage(tokens, grade, getattr(response, "cache_hit", False))
+        if (getattr(response, "finish_reason", "stop") != "stop" or getattr(response, "tool_calls", None)
+                or not isinstance(response.content, str) or not response.content.strip()):
+            self._breaker.record_failure()
+            raise AgentExecutionError("模型未返回完整的文本结果")
+        self._breaker.record_success()
+        return agent.prepare_handover(
+            target=agent.skill_name, summary=response.content,
+            artifacts={"raw_response": response.content},
+            decisions=[f"EXECUTED_BY_{agent.skill_name}"], confidence=0.85,
+        )
+
+    def _store(self):
+        # A stream may resume on another worker. Connections never cross threads.
+        return closing(SQLiteCheckpointStore(str(self._db_path)))
 
     def _save_checkpoint(self, cp: SOPCheckpoint) -> None:
-        path = self._checkpoint_dir / f"{cp.session_id}.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({
-                "session_id": cp.session_id,
-                "current_node_idx": cp.current_node_idx,
-                "completed_nodes": cp.completed_nodes,
-                "context": {k: v for k, v in cp.context.items() if not k.startswith("_")},
-                "retry_count": cp.retry_count,
-                "escalate_level": cp.escalate_level,
-                "timestamp": cp.timestamp,
-            }, f, ensure_ascii=False, indent=2)
-        logger.debug("Checkpoint 已保存: %s (%d/%d)", cp.session_id, cp.current_node_idx, cp.current_node_idx)
+        with self._store() as store:
+            store.save(cp.session_id, vars(cp))
 
     def _load_checkpoint(self, session_id: str) -> Optional[SOPCheckpoint]:
+        with self._store() as store:
+            data = store.load(session_id)
+        if data:
+            return SOPCheckpoint(**{k: v for k, v in data.items() if k in SOPCheckpoint.__dataclass_fields__})
+        # Import legacy file checkpoints once. Never derive a path from arbitrary input.
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session_id):
+            return None
         path = self._checkpoint_dir / f"{session_id}.json"
-        if not path.exists():
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return SOPCheckpoint(**data)
-        except Exception as e:
-            logger.warning("Checkpoint 加载失败: %s", e)
-            return None
+        if path.is_file() and not path.is_symlink():
+            cp = SOPCheckpoint(**json.loads(path.read_text(encoding="utf-8")))
+            if cp.session_id != session_id:
+                raise ValueError("Mismatched SOP session")
+            self._save_checkpoint(cp)
+            path.unlink()
+            return cp
+        return None
 
     def _cleanup_checkpoint(self, session_id: str) -> None:
-        path = self._checkpoint_dir / f"{session_id}.json"
-        if path.exists():
-            path.unlink()
-            logger.info("Checkpoint 已清理: %s", session_id)
+        with self._store() as store:
+            store.delete(session_id)
 
     def resume(self, session_id: str, sop: SOPNode, context: Dict) -> Optional[HandoverPackage]:
-        """从已有 checkpoint 恢复执行。"""
-        cp = self._load_checkpoint(session_id)
-        if not cp:
-            logger.warning("无 checkpoint 可恢复: %s", session_id)
-            return None
-        context.update(cp.context)
-        return self.run(sop, context, session_id=session_id)
+        """Resume a persisted pipeline, including an approved node."""
+        for item in self._pipeline(sop, context, session_id, resume_only=True):
+            if isinstance(item, HandoverPackage):
+                return item
+        return None
 
-    # ---- HITL ----
+    def _consume_approval(self, session_id: str, node: str, index: int) -> bool:
+        with self._store() as store:
+            return store.consume_approval(session_id, node, index)
 
     def approve(self, session_id: str) -> Optional[str]:
-        """批准 HITL 暂停的节点继续执行。返回节点名称。"""
-        node_name = self._hitl_pending.pop(session_id, None)
-        if node_name:
-            logger.info("HITL 批准: session=%s node=%s", session_id, node_name)
-        return node_name
+        """Approve exactly one pending node for the next resume."""
+        with self._store() as store:
+            return store.decide(session_id, "approved")
 
     def reject(self, session_id: str) -> Optional[str]:
-        """拒绝 HITL 暂停的节点，跳过执行。返回节点名称。"""
-        node_name = self._hitl_pending.pop(session_id, None)
-        if node_name:
-            logger.warning("HITL 拒绝: session=%s node=%s", session_id, node_name)
-        return node_name
+        """Reject the node and stop its dependent steps on resume."""
+        with self._store() as store:
+            return store.decide(session_id, "rejected")
 
     def hitl_status(self) -> Dict[str, str]:
-        """查看所有待审批的 HITL 暂停。"""
-        return dict(self._hitl_pending)
-
-    def run_stream(self, sop: SOPNode, ctx: Dict) -> Generator:
-        """流式执行 SOP 管道，每节点完成 yield SSE 事件。"""
-        sid = uuid.uuid4().hex[:12]
-        ctx["_session_id"] = sid
-        for i, n in enumerate(sop.sub_steps):
-            r = self._execute_with_retry(n, ctx, None, sid, i)
-            if r:
-                event = StreamEvent("node_done", {
-                    "node": n.name, "idx": i,
-                    "total": len(sop.sub_steps),
-                    "summary": r.summary[:200],
-                })
-                yield str(event)
+        with self._store() as store:
+            return store.pending_approvals()

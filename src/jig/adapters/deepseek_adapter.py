@@ -14,6 +14,20 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
+def _configure_tool_choice(request: Dict[str, Any], choice: Any) -> None:
+    """Preserve standard keywords and support Jig's function-name shorthand."""
+    if choice is None:
+        return
+    if isinstance(choice, str) and choice not in ("none", "auto", "required"):
+        choice = {"type": "function", "function": {"name": choice}}
+    if choice == "required" or isinstance(choice, dict):
+        # DeepSeek rejects forced calls in thinking mode.
+        if (request.get("thinking") or {}).get("type") == "enabled":
+            raise ValueError("Forced DeepSeek tool choice requires thinking to be disabled")
+        request["thinking"] = {"type": "disabled"}
+    request["tool_choice"] = choice
+
+
 class DeepSeekAdapter:
     """DeepSeek API 适配器（增强版）。
 
@@ -49,13 +63,7 @@ class DeepSeekAdapter:
         model: str = "deepseek-flash",
     ) -> Dict[str, Any]:
         """准备 API 请求参数（含 reasoning_effort 注入）。"""
-        if tools and model in self.REASONER_MODELS:
-            logger.warning("模型 %s 不支持 FC，自动降级到 deepseek-flash", model)
-            model = "deepseek-flash"
-            self._fc_fallback_triggered = True
-
         processed_messages = self._process_messages(messages)
-        processed_tool_choice = self._process_tool_choice(tool_choice)
 
         request: Dict[str, Any] = {
             "model": model,
@@ -64,8 +72,7 @@ class DeepSeekAdapter:
 
         if tools:
             request["tools"] = tools
-        if processed_tool_choice is not None:
-            request["tool_choice"] = processed_tool_choice
+        _configure_tool_choice(request, tool_choice)
 
         # 注入 reasoning_effort（仅 Pro 模型）
         if model in self.REASONER_MODELS and self._reasoning_effort != "medium":
@@ -147,18 +154,6 @@ class DeepSeekAdapter:
                     msg_copy.pop("reasoning_content", None)
             processed.append(msg_copy)
         return processed
-
-    def _process_tool_choice(self, tool_choice: Any) -> Any:
-        if tool_choice is None:
-            return None
-        if tool_choice == "required":
-            logger.warning("tool_choice='required' 在 DeepSeek 上不可靠，建议指定函数名称")
-            return "required"
-        if isinstance(tool_choice, dict):
-            return tool_choice
-        if isinstance(tool_choice, str):
-            return {"type": "function", "function": {"name": tool_choice}}
-        return tool_choice
 
     @property
     def repair_stats(self) -> Dict[str, int]:

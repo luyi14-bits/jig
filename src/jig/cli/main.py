@@ -1,278 +1,256 @@
-"""Tree-SOP Agent CLI 入口。"""
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+"""Jig CLI shared by the console script, module launcher and source checkout."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
-from ..core.skill_registry import SkillRegistry
+from ..api import Jig
 from ..core.agent_factory import AgentFactory
-from ..adapters.model_provider import ModelRouter, DeepSeekProvider
-from ..adapters.cache_engine import CacheEngine
-from ..adapters.deepseek_adapter import DeepSeekAdapter
-
-logger = logging.getLogger(__name__)
+from ..core.skill_registry import SkillRegistry
 
 
-def main() -> None:
-    """CLI 主入口。"""
-    # 缓存引擎配置摘要
-    try:
-        print(f"[缓存引擎] 前缀顺序: {' → '.join(CacheEngine.PREFIX_ORDER)}")
-    except Exception:
-        pass
+class CommandError(Exception):
+    """A user-facing error which does not include raw provider or pip output."""
 
+
+def _parse(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Tree-SOP Agent — Skill → Agent 自动映射引擎",
+        prog="jig", description="Jig — 多 Agent 编排与技能管理", allow_abbrev=False,
     )
-    parser.add_argument(
-        "--skill-dir",
-        "-s",
-        type=str,
-        default=".",
-        help="SKILL.md 所在目录路径",
-    )
-    parser.add_argument(
-        "--list",
-        "-l",
-        action="store_true",
-        help="列出所有已加载的 skill",
-    )
-    parser.add_argument(
-        "--inspect",
-        "-i",
-        type=str,
-        default=None,
-        metavar="SKILL_NAME",
-        help="查看指定 skill 的 Agent 配置",
-    )
-    parser.add_argument(
-        "--verbose",
-        "-v",
-        action="store_true",
-        help="启用详细日志",
-    )
-    parser.add_argument(
-        "--attach",
-        "-a",
-        type=str,
-        default=None,
-        metavar="SKILL_NAMES",
-        help="向 Agent 挂载额外 Skill（逗号分隔，例: skill1,skill2）",
-    )
-    parser.add_argument(
-        "--chat",
-        "-c",
-        action="store_true",
-        help="群聊模式（Dispatcher 入口）",
-    )
-    parser.add_argument(
-        "--server",
-        action="store_true",
-        help="启动 FastAPI 服务（同步模式）",
-    )
-    parser.add_argument(
-        "--server-async",
-        action="store_true",
-        help="启动 FastAPI 服务（异步+队列模式）",
-    )
-    parser.add_argument(
-        "--eval",
-        type=str,
-        default=None,
-        metavar="DATASET.json",
-        help="运行评测集并生成报告",
-    )
-    parser.add_argument(
-        "--report",
-        type=str,
-        default=None,
-        metavar="REPORT.md",
-        help="评测报告输出路径（配合 --eval）",
-    )
-    parser.add_argument(
-        "--market-install",
-        type=str,
-        default=None,
-        metavar="PACKAGE",
-        help="从插件市场安装 skill 包",
-    )
-    parser.add_argument(
-        "--market-list",
-        action="store_true",
-        help="列出已安装的市场 skill 包",
-    )
-    parser.add_argument(
-        "--hitl-status",
-        action="store_true",
-        help="查看待审批的 HITL 暂停",
-    )
+    parser.add_argument("-s", "--skill-dir", metavar="DIR", help="技能目录（优先于 JIG_SKILLS_DIR）")
+    parser.add_argument("-v", "--verbose", action="store_true", help="显示详细日志与技能提示词")
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument("-l", "--list", action="store_true", help="列出已加载的技能")
+    commands.add_argument("-i", "--inspect", metavar="SKILL_NAME", help="查看指定技能的 Agent 配置")
+    parser.add_argument("-a", "--attach", metavar="SKILL_NAMES", help="为 --inspect 附加技能，多个名称以逗号分隔")
+    commands.add_argument("-c", "--chat", action="store_true", help="进入交互式群聊")
+    commands.add_argument("--run", metavar="PROMPT", help="运行一次 SOP 管道后退出")
+    commands.add_argument("--server", action="store_true", help="启动本机 FastAPI 服务（8000 端口）")
+    commands.add_argument("--server-async", action="store_true", help="启动本机异步服务（8001 端口）")
+    commands.add_argument("--eval", metavar="DATASET", help="本地回显基线评测，也可用 jig eval DATASET")
+    parser.add_argument("--report", metavar="REPORT.md", help="评测报告输出路径（配合 --eval）")
+    commands.add_argument("--market-install", metavar="PACKAGE", help="从可信 wheel 提取 SKILL.md，默认写入 ./skills，支持 name==version")
+    commands.add_argument("--market-list", action="store_true", help="列出技能目录中的包")
+    commands.add_argument("--hitl-status", action="store_true", help="查看待审批的 HITL 暂停")
+    args = parser.parse_args(["--eval", *argv[1:]] if argv and argv[0] == "eval" else argv)
+    if args.report is not None and args.eval is None:
+        parser.error("--report 需要与 --eval 或 eval 一起使用")
+    if args.attach is not None and not args.inspect:
+        parser.error("--attach 需要与 --inspect 一起使用")
+    if args.run is not None and not args.run.strip():
+        parser.error("--run 需要非空提示词")
+    return args
 
-    args = parser.parse_args()
 
-    # 日志级别
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+def _evaluate(dataset: str, output: str | None) -> None:
+    from ..core.eval_runner import EvalExample, EvalRunner
 
-    # 加载 skill
-    registry = SkillRegistry()
-    skill_dir = Path(args.skill_dir).resolve()
-    if skill_dir.is_dir():
-        registry.register_skill_dir(str(skill_dir))
-        count = registry.load_all()
-        print(f"已加载 {count} 个 skill（来源: {skill_dir}）")
-    else:
-        print(f"目录不存在: {skill_dir}")
-        sys.exit(1)
+    source = Path(dataset).expanduser()
+    target = Path(output).expanduser() if output is not None else source.with_name(source.stem + "-report.md")
+    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
+        raise CommandError("报告路径不能指向原评测集")
+    try:
+        # Windows editors may include a UTF-8 BOM. Do not silently drop malformed rows.
+        rows = json.loads(source.read_text(encoding="utf-8-sig"))
+        if not isinstance(rows, list) or not rows:
+            raise ValueError
+        examples = [EvalExample(**row) for row in rows]
+        for item in examples:
+            if (not isinstance(item.input, str) or not isinstance(item.expected, str)
+                    or not isinstance(item.criteria, list)
+                    or not all(isinstance(c, str) for c in item.criteria)):
+                raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise CommandError("评测集须为非空 JSON 数组，每项含字符串 input 和 expected") from exc
 
-    # --list: 列出所有 skill
-    if args.list:
-        print("\n=== 已加载 Skill 列表 ===")
-        for skill in registry.list_all():
-            model_emoji = "🚀" if skill.model == "pro" else "⚡"
-            print(f"  {model_emoji} {skill.name}: {skill.description[:60]}")
-        print(f"\n总计: {registry.count()} 个 skill")
-        return
+    print(f"评测集: {len(examples)} 条（本地回显基线，不调用模型）")
+    report = EvalRunner().run(f"{source.name} (echo baseline)", examples, lambda text: text)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    EvalRunner.save_report(report, str(target))
+    print(report.summary_text)
+    print(f"报告已保存: {target}")
 
-    # --inspect: 查看指定 skill
-    if args.inspect:
-        skill_def = registry.get(args.inspect)
-        if not skill_def:
-            print(f"未找到 skill: {args.inspect}")
-            sys.exit(1)
 
-        # 解析挂载的 skill
-        attached = []
-        if args.attach:
-            for name in args.attach.split(","):
-                name = name.strip()
-                sk = registry.get(name)
-                if sk:
-                    attached.append(sk)
-                    print(f"  已挂载 skill: {name}")
-                else:
-                    print(f"  警告: skill '{name}' 未找到, 跳过")
-
-        agent = AgentFactory.create_agent(skill_def, attached_skills=attached)
-        config = agent.config
-        display_name = skill_def.agent_name or skill_def.name
-
-        print(f"\n=== Agent 配置: {display_name} ({skill_def.name}) ===")
-        print(f"  模型等级: {config.model_grade}")
-        print(f"  模型名称: {config.session_config.model}")
-        print(f"  Temperature: {config.session_config.temperature}")
-        body_len = len(skill_def.body) if skill_def.body else 0
-        print(f"  角色 body 长度: {body_len} 字符")
-        if attached:
-            for sk in attached:
-                print(f"  挂载 skill: {sk.name} ({len(sk.body)} 字符)")
-        total_prompt_len = len(config.role_preset)
-        print(f"  组装后 prompt 总长度: {total_prompt_len} 字符")
-        print(f"  工具数: {len(config.tools)}")
-        if args.verbose:
-            print(f"\n--- 完整 Prompt ---\n{config.role_preset[:1000]}...")
-        return
-
-    # --chat: 群聊模式
-    if args.chat:
-        from ..orchestrator.dispatcher import Dispatcher
-        dispatcher = Dispatcher(skill_dir=str(skill_dir))
-        print("\n=== Tree-SOP Agent 群聊模式 ===")
-        print("输入 'exit' 或 'quit' 退出")
-        print(f"已加载 {dispatcher.registry.count()} 个 skill\n")
-        while True:
-            try:
-                user_input = input("\n> ")
-                if user_input.lower() in ("exit", "quit"):
-                    print("Bye!")
-                    break
-                result = dispatcher.handle(user_input)
-                print(f"  {result}")
-            except KeyboardInterrupt:
-                print("\nBye!")
-                break
-        return
-
-    # --server: 启动 FastAPI 服务
-    if args.server:
-        from ..server.app import app, run_server
-        print("启动 FastAPI 服务（同步模式）: http://localhost:8000")
-        run_server(host="0.0.0.0", port=8000)
-        return
-
-    # --server-async: 启动异步 FastAPI 服务
-    if args.server_async:
+def _serve(asynchronous: bool, skill_dir: str | None) -> None:
+    try:
         import uvicorn
-        from ..server.async_app import app as async_app
-        print("启动 FastAPI 服务（异步+队列模式）: http://localhost:8001")
-        uvicorn.run(async_app, host="0.0.0.0", port=8001)
-        return
+        if asynchronous:
+            from ..server.async_app import app
+        else:
+            from ..server.app import app
+        if app is None:
+            raise ImportError
+    except ImportError as exc:
+        raise CommandError('服务模式需要额外依赖，请运行 python -m pip install "jig-toolguard[server]"') from exc
 
-    # --eval: 运行评测集
-    if args.eval:
-        from ..core.eval_runner import EvalRunner
-        import json
-        dataset_path = args.eval
-        report_path = args.report or dataset_path.replace(".json", "-report.md")
-        examples = EvalRunner.load_dataset(dataset_path)
-        print(f"评测集: {len(examples)} 条")
-        runner = EvalRunner()
-        # 简单 echo judge（无 LLM key 时可用）
-        report = runner.run(dataset_path, examples, lambda x: x)
-        EvalRunner.save_report(report, report_path)
-        print(report.summary_text)
-        print(f"报告已保存: {report_path}")
-        return
+    previous = os.environ.get("JIG_SKILLS_DIR")
+    try:
+        if skill_dir is not None:
+            os.environ["JIG_SKILLS_DIR"] = str(_skill_path(skill_dir))
+        uvicorn.run(app, host="127.0.0.1", port=8001 if asynchronous else 8000)
+    finally:
+        if previous is None:
+            os.environ.pop("JIG_SKILLS_DIR", None)
+        else:
+            os.environ["JIG_SKILLS_DIR"] = previous
 
-    # --market-install: 从插件市场安装 skill 包
-    if args.market_install:
-        from ..contrib.plugin_market import PluginMarket
-        market = PluginMarket(install_dir=str(skill_dir))
-        output = market.install_package(args.market_install)
-        print(output)
-        # 刷新注册表
-        registry.register_skill_dir(str(skill_dir))
-        registry.load_all()
-        print(f"已刷新，当前 {registry.count()} 个 skill")
-        return
 
-    # --market-list: 列出已安装的市场包
-    if args.market_list:
-        from ..contrib.plugin_market import PluginMarket
-        market = PluginMarket()
-        for pkg in market.list_installed():
-            print(f"  📦 {pkg}")
-        return
+def _skill_path(selected: str | None) -> Path:
+    from ..skill_paths import resolve_skills_dir
 
-    # --hitl-status: 查看待审批 HITL 暂停
+    directory = resolve_skills_dir(selected)
+    if not directory.is_dir():
+        raise CommandError(f"技能目录不存在: {directory}")
+    return directory
+
+
+def _run(app: Jig, prompt: str) -> int:
+    try:
+        result = app.run(prompt)
+    except Exception as exc:
+        # Provider errors can include request bodies, authentication headers and raw URLs.
+        raise CommandError("执行失败，请检查模型配置及网络连接") from exc
+    failed = result.startswith(("❌", "错误:"))
+    print(result, file=sys.stderr if failed else sys.stdout)
+    return int(failed)
+
+
+def _chat(app: Jig) -> None:
+    print(f"Jig 群聊模式，已加载 {app.skill_count} 个 skill。输入 exit、quit 或 q 退出。")
+    while True:
+        try:
+            text = input("> ").strip()
+            if text.casefold() in {"exit", "quit", "q"}:
+                break
+            if text:
+                _run(app, text)
+        except (KeyboardInterrupt, EOFError):
+            print()
+            break
+        except CommandError as exc:
+            print(exc, file=sys.stderr)
+    print("Bye!")
+
+
+def _inspect(registry: SkillRegistry, name: str, attachments: str | None, verbose: bool) -> None:
+    skill = registry.get(name)
+    if skill is None:
+        raise CommandError(f"未找到 skill: {name}")
+    attached = []
+    if attachments is not None:
+        for extra in dict.fromkeys(part.strip() for part in attachments.split(",")):
+            item = registry.get(extra)
+            if item is None:
+                raise CommandError(f"未找到要挂载的 skill: {extra}")
+            attached.append(item)
+
+    config = AgentFactory.create_agent(skill, attached_skills=attached).config
+    print(f"=== Agent 配置: {skill.agent_name or skill.name} ({skill.name}) ===")
+    print(f"  模型等级: {config.model_grade}")
+    print(f"  模型名称: {config.session_config.model}")
+    print(f"  Temperature: {config.session_config.temperature}")
+    print(f"  角色 body 长度: {len(skill.body)} 字符")
+    for item in attached:
+        print(f"  挂载 skill: {item.name} ({len(item.body)} 字符)")
+    print(f"  组装后 prompt 总长度: {len(config.role_preset)} 字符")
+    print(f"  工具数: {len(config.tools)}")
+    if verbose:
+        print(f"\n--- 完整 Prompt ---\n{config.role_preset}")
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    # Local reports, approvals and server startup do not need to scan the working tree.
+    if args.eval is not None:
+        _evaluate(args.eval, args.report)
+        return 0
+    if args.server or args.server_async:
+        _serve(args.server_async, args.skill_dir)
+        return 0
     if args.hitl_status:
         from ..orchestrator.sop_runner import SOPRunner
-        runner = SOPRunner()
-        pending = runner.hitl_status()
-        if pending:
-            for sid, node in pending.items():
-                print(f"  ⏸ {sid}: {node}")
-        else:
+
+        pending = SOPRunner().hitl_status()
+        for sid, node in pending.items():
+            print(f"{sid}: {node}")
+        if not pending:
             print("无待审批的 HITL 暂停")
-        return
+        return 0
 
-    # 默认模式：输出系统概览
-    router = ModelRouter()
-    cache = CacheEngine()
-    adapter = DeepSeekAdapter()
+    if args.market_install is not None or args.market_list:
+        from ..contrib.plugin_market import PluginMarket
 
-    print("\n=== Tree-SOP Agent 系统概览 ===")
-    print(f"  Skill 总数: {registry.count()}")
-    print(f"  Pro skill: {len(registry.list_by_model('pro'))}")
-    print(f"  Flash skill: {len(registry.list_by_model('flash'))}")
-    print(f"  Model Router session: {router.all_session_ids()}")
-    print(f"  Cache 前缀顺序: {' → '.join(cache.PREFIX_ORDER)}")
-    print(f"  FC 适配器: {'已就绪' if not adapter.fc_fallback_triggered else '已降级'}")
+        # Never write into the default, bundled skills under site-packages.
+        destination = args.skill_dir or os.getenv("JIG_SKILLS_DIR") or "./skills"
+        market = PluginMarket(install_dir=destination)
+        if args.market_install is not None:
+            print(market.install_package(args.market_install))
+        else:
+            packages = market.list_installed()
+            for package in packages:
+                print(f"  📦 {package}")
+            if not packages:
+                print("📦 暂无已安装的技能包")
+        return 0
+
+    directory = _skill_path(args.skill_dir)
+    if args.chat or args.run is not None:
+        app = Jig(skills_dir=str(directory))
+        if args.run is not None:
+            return _run(app, args.run.strip())
+        _chat(app)
+        return 0
+
+    registry = SkillRegistry()
+    registry.register_skill_dir(directory)
+    registry.load_all()
+    if args.inspect is not None:
+        _inspect(registry, args.inspect, args.attach, args.verbose)
+    elif args.list:
+        for skill in sorted(registry.list_all(), key=lambda s: s.name):
+            print(f"  [{skill.model}] {skill.name}: {skill.description[:60]}")
+        print(f"总计: {registry.count()} 个 skill")
+    else:
+        from ..adapters.cache_engine import CacheEngine
+        from ..adapters.deepseek_adapter import DeepSeekAdapter
+        from ..adapters.model_provider import ModelRouter
+
+        print(f"=== Jig 系统概览（来源: {directory}）===")
+        print(f"  Skill 总数: {registry.count()}")
+        print(f"  Pro skill: {len(registry.list_by_model('pro'))}")
+        print(f"  Flash skill: {len(registry.list_by_model('flash'))}")
+        print(f"  Model Router session: {ModelRouter().all_session_ids()}")
+        print(f"  Cache 前缀顺序: {' -> '.join(CacheEngine.PREFIX_ORDER)}")
+        print(f"  FC 适配器: {'已降级' if DeepSeekAdapter().fc_fallback_triggered else '已就绪'}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Return a process status so console scripts and both module launchers agree."""
+    # Redirected stdout on Windows can be GBK or another legacy code page. Preserve
+    # the caller's encoding while gracefully escaping unrepresentable characters.
+    for stream in (sys.stdout, sys.stderr):
+        if getattr(stream, "errors", None) == "strict" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+    args = _parse(sys.argv[1:] if argv is None else argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s: %(message)s",
+    )
+    try:
+        return _dispatch(args)
+    except (CommandError, OSError, ValueError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

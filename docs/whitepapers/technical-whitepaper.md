@@ -1,5 +1,7 @@
 # Jig — Technical Whitepaper
 
+> **Historical edition.** This paper describes an earlier release. The current source is available under [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE).
+
 > **Version**: Alpha 0.2 | **Last Updated**: 2026-07-15
 > **Status**: Architecture Design Document
 

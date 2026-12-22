@@ -9,6 +9,8 @@ tags: [Agent, 架构, 路线图, Jig, ToolGuard]
 
 # Jig 技术路线：从 Agent 编排框架到预执行安全门禁
 
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+
 > 2026 年的 Agent 框架赛道已经拥挤不堪——LangGraph 37k★、CrewAI 55k★、PydanticAI 18k★，巨头 OpenAI 和 LangChain 也在争相定义 "Harness"。
 > Jig 选择了一条不一样的路：**不做"又一个编排框架"，而是做 Agent 防火墙。**
 

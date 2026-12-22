@@ -7,7 +7,8 @@ Exposes /metrics endpoint for Prometheus scraping.
 from __future__ import annotations
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
+from threading import Lock
 from typing import Callable, Dict, List
 
 
@@ -33,28 +34,26 @@ class MetricsCollector:
     """线程安全的 metrics 采集器。"""
 
     def __init__(self):
-        self._metrics: Dict[str, List[float]] = defaultdict(list)
-        self._errors: Dict[str, int] = defaultdict(int)
+        self._metrics: Dict[str, MetricSummary] = defaultdict(MetricSummary)
+        self._lock = Lock()
 
     def record(self, name: str, duration_ms: float, error: bool = False) -> None:
-        self._metrics[name].append(duration_ms)
-        if error:
-            self._errors[name] += 1
+        # Keep a bounded summary per operation instead of retaining every request.
+        with self._lock:
+            item = self._metrics[name]
+            item.count += 1
+            item.total_ms += duration_ms
+            item.errors += int(error)
+            item.min_ms = min(item.min_ms, duration_ms)
+            item.max_ms = max(item.max_ms, duration_ms)
 
     def summary(self, name: str) -> MetricSummary:
-        durations = self._metrics.get(name, [])
-        if not durations:
-            return MetricSummary()
-        return MetricSummary(
-            count=len(durations),
-            total_ms=sum(durations),
-            errors=self._errors.get(name, 0),
-            min_ms=min(durations),
-            max_ms=max(durations),
-        )
+        with self._lock:
+            return replace(self._metrics[name]) if name in self._metrics else MetricSummary()
 
     def all_summaries(self) -> Dict[str, MetricSummary]:
-        return {k: self.summary(k) for k in list(self._metrics.keys())}
+        with self._lock:
+            return {name: replace(item) for name, item in self._metrics.items()}
 
     def metrics_text(self) -> str:
         """Prometheus text format output."""

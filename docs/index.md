@@ -1,26 +1,27 @@
-# Jig
+# Jig ToolGuard
 
-**A self-built multi-agent orchestration framework with hard-constraint Harness layer.**
+Jig is a Python framework for running a sequence of agents. Each stage uses a skill from a Markdown file, receives the previous stage’s summary, and passes its output to the next stage.
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python)](https://python.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/luyi14-bits/jig/blob/main/LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-112%2F117-brightgreen)](https://github.com/luyi14-bits/jig/actions)
+[Quick start](quickstart.md) · [Python API](guides/api-reference.md) · [中文指南](guides/user-guide.md)
 
-Jig lets developers assemble their own agents with a few lines of code — with **DeepSeek cache optimization** and **ToolGuard hard constraints** built-in, not bolted on.
+## Try the default pipeline
 
 ```python
 from jig import Jig
 
-app = Jig(model="deepseek-v4-flash")
-result = app.run("Build a login flow with OTP")
-print(result)
+app = Jig()
+print(app.skill_count)
+print(app.run("Review a login flow"))
 ```
 
-## Why Jig?
+Version 0.6.5 bundles 11 skills. The default workflow uses four of them for requirements, specification, implementation and acceptance. With no DeepSeek key configured, a local demo produces output marked `[Mock]`. Configure `DEEPSEEK_API_KEY` only when you want to send prompts to the provider.
 
-- ⚡ **Harness-first**: ToolGuard pre-execution interception (unique vs LangGraph/CrewAI)
-- 🧩 **12 preset agents**: PM · Trinity · Spec · Coding · Review · TDD · Acceptance · Security · DevOps · Secretary · LOOP SOP
-- 🧠 **4-layer memory**: SHA-256 cache → Context partition → Embedding → SQLite
-- 🌐 **Multi-model**: DeepSeek + OpenAI (extensible via BaseModelProvider)
-- 🔄 **Graph engine**: Conditional routing, parallel execution, loop detection
-- 🔌 **Plugin system**: VisionTool (free local Florence-2), ImageReader
+## Explore the framework
+
+- [Define a skill](guides/building-agents.md) and inspect its prompt.
+- [Run the CLI or a local HTTP service](guides/cli-reference.md).
+- [Review the scope of ToolGuard checks](agent-firewall.md) before integrating tools.
+
+## License
+
+The current source is available under [MITNC-1.0 (MIT + NO CLAUDE)](https://github.com/luyi14-bits/jig/blob/python/LICENSE). The package license expression is `LicenseRef-MITNC-1.0`. See section 2 for exclusions.

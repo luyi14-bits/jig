@@ -1,15 +1,15 @@
-# Best Practices
+# Best practices
 
-## Skill Writing
-- Keep SKILL.md under 200 chars in description
-- Use `model: flash` for simple tasks, `model: pro` for complex
-- Prefix skill files with the agent role (e.g., `agent-`)
+## Skills
 
-## Error Handling
-- Always check `HandoverPackage.confidence` 
-- If confidence < 0.5, escalate to HITL
+Give each skill a unique name, a short description and a narrow purpose. Keep each definition in its own directory named for the role, with the filename `SKILL.md`. Run `jig --inspect SKILL_NAME` to verify its metadata.
 
-## Performance
-- Use `arun()` for pipelines with > 10 nodes
-- Enable metrics via `/metrics` endpoint
-- Set `timeout_seconds` on CPU-heavy nodes
+## Execution
+
+Start without provider credentials to exercise the local demo. Check the outcome in `HandoverPackage.decisions` and the `mock` flag in `artifacts` before treating a pipeline as a live success.
+
+Use fresh context dictionaries for new requests. Keep checkpoint stores private. They may contain user input and intermediate model output.
+
+## Tool access
+
+Read the [ToolGuard documentation](../agent-firewall.md) before adding custom tools. Enforce the actual file, network and process permissions in your integration and run external tools with the least privileges required.

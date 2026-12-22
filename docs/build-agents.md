@@ -1,20 +1,21 @@
-# Building Agents
+# Building agents
 
-Create `skills/my-agent/SKILL.md`:
+A skill consists of a `SKILL.md` file with YAML metadata and Markdown instructions. To define a new role, create `skills/reviewer/SKILL.md`.
 
-```yaml
+```markdown
 ---
-name: my-agent
-description: "My custom agent"
+name: reviewer
+description: "Checks a requirement for missing details"
 model: flash
-tools: [read, write, search]
 ---
+
+List the missing details in the supplied requirement.
 ```
 
-Jig loads it automatically:
+Inspect the custom directory without making a model request.
 
-```python
-from jig import Jig
-app = Jig(skills_dir="./skills")
-print(app.list_agents())
+```bash
+jig --skill-dir ./skills --inspect reviewer
 ```
+
+See [Building agents with Jig](guides/building-agents.md) to run the role as a single stage.

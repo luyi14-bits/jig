@@ -5,13 +5,13 @@ from jig.core.skill_def import SkillDef
 
 
 def test_dispatcher_missing_pm():
-    """无 PM Agent 时应返回执行结果（SOPRunner fallback）。"""
+    """显式注入的空注册表不能回退到其它目录的技能。"""
     registry = _MockRegistry()
     factory = _MockFactory(registry)
     d = Dispatcher(registry, factory)
     result = d.handle("写一个 hello world")
     assert result is not None
-    assert "SOP 管道执行完成" in result or "完成" in result
+    assert "失败" in result and "pm-analysis" in result
 
 
 class _MockRegistry:

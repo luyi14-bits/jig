@@ -2,7 +2,7 @@
 """Jig CLI 自测脚本。
 
 执行方式（不依赖 GUI / IDE）:
-    python auto_test.py
+    python scripts/auto_test.py
 
 遵循第二十一荣（自测循环多策略验证）：
 - 每策略执行后验证结果
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import subprocess
 import sys
 from pathlib import Path
 
@@ -30,7 +29,7 @@ def check_dependencies() -> bool:
     """检查依赖是否完整。"""
     missing = []
     for pkg, mod_name in [("pydantic", "pydantic"), ("pydantic_settings", "pydantic_settings"),
-                           ("pyyaml", "yaml"), ("pytest", "pytest")]:
+                           ("pyyaml", "yaml"), ("httpx", "httpx"), ("filelock", "filelock")]:
         if importlib.util.find_spec(mod_name) is None:
             missing.append(pkg)
     if missing:
@@ -213,15 +212,16 @@ def test_deepseek_adapter() -> bool:
 
         adapter = DeepSeekAdapter()
 
-        # FC 降级测试
+        # Tools must preserve the selected model.
         request = adapter.prepare_request(
             messages=[{"role": "user", "content": "hello"}],
             tools=[{"type": "function", "function": {"name": "test"}}],
             model="deepseek-v4-pro",
         )
-        assert request["model"] == "deepseek-flash"
-        assert adapter.fc_fallback_triggered
-        print("[OK] DeepSeek 适配器: pro -> flash 降级正确")
+        assert request["model"] == "deepseek-v4-pro"
+        assert request["tools"][0]["function"]["name"] == "test"
+        assert not adapter.fc_fallback_triggered
+        print("[OK] DeepSeek 适配器: 工具调用保留指定的 Pro 模型")
 
         # reasoning_content 保留（带 tool_calls）
         adapter2 = DeepSeekAdapter()
@@ -229,7 +229,7 @@ def test_deepseek_adapter() -> bool:
             {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function"}]},
         ]
         processed = adapter2.prepare_request(messages_with_tools)
-        # 应保留 reasoning_content 字段
+        assert processed["messages"] == messages_with_tools
         print("[OK] DeepSeek 适配器: 消息处理无异常")
 
         return True
@@ -292,14 +292,19 @@ def test_orchestrator() -> bool:
             ],
         )
 
-        # 用 mock resolver
+        from jig.core.agent_factory import AgentFactory
+        from jig.core.skill_def import SkillDef
+        resolved = []
+
         def resolver(name):
-            return None  # mock — 不真正执行
+            resolved.append(name)
+            return AgentFactory.create_agent(SkillDef(name=name, description="self-test"))
 
         orch = SequentialOrchestrator(agent_resolver=resolver)
         result = orch.execute(sop, {})
-        assert result is not None
-        assert len(orch.execution_log) > 0
+        assert result.source_agent == "test-skill-2"
+        assert resolved == ["test-skill-1", "test-skill-2"]
+        assert all(entry["status"] != "跳过" for entry in orch.execution_log)
         print("[OK] SOP 编排: 顺序调度执行正确")
 
         return True
@@ -362,7 +367,7 @@ def main():
     print("[OK] 依赖检查通过\n")
 
     # 确保 src/ 在 Python path 中
-    src_dir = Path(__file__).parent / "src"
+    src_dir = Path(__file__).resolve().parents[1] / "src"
     if src_dir.exists():
         sys.path.insert(0, str(src_dir.resolve()))
 

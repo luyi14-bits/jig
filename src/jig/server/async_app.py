@@ -1,36 +1,29 @@
-"""服务化架构 — FastAPI 异步应用服务。
-
-IDEA-038: 将 FastAPI server 升级为异步执行 + 队列支持。
-"""
+"""轻量 FastAPI 服务，技能目录由部署方配置。"""
 
 from __future__ import annotations
 
-import json
-import logging
-from typing import Any, Dict, Optional
+from .. import __version__
+from ..orchestrator.dispatcher import Dispatcher
 
 try:
-    from fastapi import FastAPI, HTTPException
-    from pydantic import BaseModel
-
-    app = FastAPI(title="Jig API", version="Alpha 0.2")
-
-    class ExecuteRequest(BaseModel):
-        prompt: str
-        skill_dir: str = "skills"
-
-    _results: Dict[str, Any] = {}
-
-    @app.post("/execute")
-    async def execute(request: ExecuteRequest) -> Dict[str, Any]:
-        from jig import Jig
-        h = Jig(skills_dir=request.skill_dir)
-        result = h.run(request.prompt)
-        return {"result": result}
-
-    @app.get("/health")
-    async def health() -> Dict[str, str]:
-        return {"status": "ok", "version": "Alpha 0.2"}
-
+    from fastapi import FastAPI
 except ImportError:
     app = None
+else:
+    from pydantic import BaseModel, ConfigDict, Field
+
+    app = FastAPI(title="Jig API", version=__version__)
+
+    class ExecuteRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        prompt: str = Field(min_length=1, max_length=102400, pattern=r"\S")
+
+    @app.post("/execute")
+    def execute(request: ExecuteRequest) -> dict[str, str]:
+        # FastAPI runs synchronous routes in a worker, including skill loading.
+        result = Dispatcher().dispatch(request.prompt, include_repo=False)
+        return {"result": result.summary}
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "version": app.version}

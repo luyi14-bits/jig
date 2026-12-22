@@ -1,37 +1,20 @@
-# Agent Firewall
+# ToolGuard
 
-Jig's core differentiator: **pre-execution tool interception**.
-
-## ToolGuard
-
-Every tool call passes through ToolGuard before execution:
-
-1. **Whitelist check** — agent role must have permission for the tool
-2. **Denylist check** — dangerous operations blocked globally
-3. **Runtime hook** — custom pre-use validation
+Use `ToolGuard.check` to decide whether a named role may request a tool. The method returns a boolean and never executes the tool.
 
 ```python
 from jig.adapters.mcp_client import ToolGuard
 
-# Blocked
-ToolGuard.check("pm", "Bash(rm -rf /)")  # → False
-
-# Allowed
-ToolGuard.check("coding", "Write", "src/app.py")  # → True
+assert ToolGuard.check("coding", "Write", "src/app.py")
+assert not ToolGuard.check("pm", "Write", "src/app.py")
 ```
 
-## CircuitBreaker
+## What the check covers
 
-Three-state circuit breaker protects against cascading failures:
+The guard normalizes known skill names to role aliases and checks the tool name and argument string against a global denylist. A configured role must also match its allowlist. Roles without an allowlist receive only the global checks.
 
-- CLOSED — normal operation
-- OPEN — failing, calls rejected
-- HALF_OPEN — recovery probe
+In the SOP runner, the preflight check examines declared tool names. A denylist match stops the stage. An unexpected declaration for a role with an allowlist produces a warning.
 
-## Comparison
+## Integrating a tool
 
-| Feature | deepagents | OpenAI SDK | Jig |
-|---------|:----------:|:----------:|:---:|
-| Pre-execution intercept | ❌ | ❌ | ✅ |
-| Hard constraints | ❌ prompt | ❌ prompt | ✅ code |
-| External agent governance | ❌ | ❌ | ✅ Meta-Harness |
+Call the guard before dispatching the actual tool and stop when it returns `False`. Validate structured arguments, file paths and permissions inside the integration. Keep tool execution within an appropriately restricted environment. A text match alone cannot enforce file-system isolation or control processes launched outside Jig.

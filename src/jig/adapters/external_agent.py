@@ -39,7 +39,7 @@ class ClaudeCodeAdapter(ExternalAgentAdapter):
 
     def send(self, prompt: str) -> str:
         from ..orchestrator.dispatcher import Dispatcher
-        d = Dispatcher(skill_dir="skills")
+        d = Dispatcher()
         return d.handle(prompt)
 
     def stop(self) -> None:
@@ -53,10 +53,13 @@ class MetaHarness:
     才能访问 Jig 的内部 Agent。
     """
 
-    def __init__(self) -> None:
-        self._registry = SkillRegistry()
-        self._registry.register_skill_dir("skills")
-        self._registry.load_all()
+    def __init__(self, registry: Optional[SkillRegistry] = None) -> None:
+        if registry is None:
+            from ..skill_paths import resolve_skills_dir
+            registry = SkillRegistry()
+            registry.register_skill_dir(resolve_skills_dir())
+            registry.load_all()
+        self._registry = registry
         self._mcp = MCPServer(self._registry)
         self._adapters: Dict[str, ExternalAgentAdapter] = {}
 

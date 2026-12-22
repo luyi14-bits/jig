@@ -110,14 +110,17 @@ class GraphOrchestrator:
                 )
                 try:
                     result = self._runner.run(sub, self._context)
+                    if "PIPELINE_COMPLETED" not in result.decisions:
+                        raise GraphRuntimeError(f"节点 {node.name} 停止执行")
                     # 从 context 提取真实节点输出（而非 pipeline 级摘要）
                     summary = self._context.get(f"_node_output_{node.name}", "")
                     self._context[node.name] = summary
                     # 串联：当前节点输出作为下一节点的前置上下文
                     self._context["_prev_summary"] = summary
-                except Exception as e:
-                    logger.warning("图节点 %s 执行失败: %s", node.name, e)
-                    self._context[node.name] = f"[error] {e}"
+                except GraphRuntimeError:
+                    raise
+                except Exception as exc:
+                    raise GraphRuntimeError(f"节点 {node.name} 执行失败") from exc
             else:
                 self._context[node.name] = f"[pending] {node.skill_ref}"
 

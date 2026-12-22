@@ -9,6 +9,8 @@ tags: [Agent, Harness, ToolGuard, 安全, DeepSeek]
 
 # 深挖 Jig Harness：唯一做事前代码拦截的 Agent 安全层
 
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+
 > deepagents 说 "trust the LLM"。Jig 说 "verify before execute"。
 > 代码级事前拦截 vs prompt 级事后劝说——这就是差距。
 

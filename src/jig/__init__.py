@@ -1,25 +1,19 @@
-# Jig — 自研多 Agent 编排框架
-#
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+"""Jig SDK with 11 bundled skills.
 
-"""Jig: 自研多 Agent 编排框架 — 13 个预设角色、4 层记忆、硬约束 Harness。
-
-快速开始:
     from jig import Jig
-    app = Jig(skills_dir="./skills")
-    result = app.run("帮我做一个登录功能")
-    print(result)
-
-二次开发:
-    from jig import Jig, SkillRegistry, ConfigManager, LoopEngine
-    from jig.adapters.cache_engine import CacheEngine
-    
     app = Jig()
-    app.add_agent("my-agent", "角色描述", tools=["read", "write"])
-    app.attach_skill("path/to/skill.md")
-    app.set_pipeline([pm_agent, coding_agent, qa_agent])
-    result = await app.arun("任务描述", on_stage=my_callback)
+    print(app.list_agents())
+    result = app.run("Review the proposal")
+    # In async code use await app.arun(prompt).
 """
+
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("jig-toolguard")
+except PackageNotFoundError:
+    __version__ = "0.6.5"
 
 from .api import Jig
 from .core.skill_registry import SkillRegistry

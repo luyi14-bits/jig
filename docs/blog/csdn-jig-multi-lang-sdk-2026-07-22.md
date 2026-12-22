@@ -6,6 +6,8 @@ date: 2026-07-22
 
 # Jig 多语言 SDK 设计之路 — 同一套 Agent 定义，三种语言实现
 
+> **历史资料**。下文记录写作时的版本和许可。当前 Jig 源码采用 [MITNC-1.0](https://github.com/luyi14-bits/jig/blob/python/LICENSE)。
+
 > 用 git orphan 分支实现 Python / TypeScript / Rust 三语言 SDK 的独立演进。SKILL.md 是共享协议，ToolGuard 是共享架构，各语言自由优化。
 
 ---

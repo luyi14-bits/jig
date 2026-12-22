@@ -1,8 +1,9 @@
 site_name: Jig
-site_description: A self-built multi-agent orchestration framework with hard-constraint Harness layer
+site_description: Python agent pipelines, skill definitions and tool policy checks
 site_url: https://luyi14-bits.github.io/jig
 repo_url: https://github.com/luyi14-bits/jig
 repo_name: luyi14-bits/jig
+edit_uri: edit/python/docs/
 
 theme:
   name: material
@@ -20,23 +21,24 @@ theme:
 nav:
   - Home: index.md
   - Quick Start: quickstart.md
-  - Installation: installation.md
+  - Installation: guides/installation.md
   - Usage:
-    - CLI: usage/cli.md
-    - Python API: usage/api.md
-    - Streaming: usage/streaming.md
-  - Building Agents: build-agents.md
+    - CLI: guides/cli-reference.md
+    - Python API: guides/api-reference.md
+    - DeepSeek: awesome-deepseek/agent-guide.md
+    - Building Agents: guides/building-agents.md
+    - Best Practices: guides/best-practices.md
+    - FAQ: guides/faq.md
+  - 中文:
+    - 项目简述: project-overview.md
+    - 用户指南: guides/user-guide.md
+    - 接入 DeepSeek: awesome-deepseek/agent-guide.zh-CN.md
   - Architecture: architecture.md
-  - Preset Agents: agents.md
-  - Contributing: guides/contributing.md
-  - Comparison: comparison.md
-  - Roadmap: roadmap.md
   - Agent Firewall: agent-firewall.md
-  - Examples:
-    - Web Tool: examples/web-tool/README.md
-    - Data Processing: examples/data-processing/README.md
-    - Code Review: examples/code-review/README.md
-  - Contributing: contributing.md
+  - Archive:
+    - Comparison: comparison.md
+    - Roadmap: roadmap.md
+  - Contributing: guides/contributing.md
 
 markdown_extensions:
   - admonition

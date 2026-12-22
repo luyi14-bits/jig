@@ -1,99 +1,66 @@
-<div align="center">
+# Jig-ToolGuard
 
-# ⚡ Jig-ToolGuard
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
+[![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![Version 0.6.5](https://img.shields.io/badge/version-0.6.5-orange)](CHANGELOG.md)
 
-**The first pre-execution Agent Firewall. Intercept tool calls before execution.**
+Jig runs role-based AI workflows from Python, a terminal or a local HTTP service. The default workflow passes a request through product analysis, specification, implementation and acceptance review. Each stage receives the preceding output. The SDK returns the last answer and the workflow status.
 
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python&logoColor=white)](https://python.org)
-[![PyPI](https://img.shields.io/badge/pypi-jig--toolguard-blue?logo=pypi)](https://pypi.org/project/jig-toolguard/)
-[![Tests](https://img.shields.io/badge/tests-206%2F206-brightgreen)](tests/)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Status](https://img.shields.io/badge/status-alpha_v0.6.4-orange)](CHANGELOG.md)
-[![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
+[中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
 
----
+## Quick start
 
-[Why Jig?](#why-jig) • [Quick Start](#quick-start) • [Features](#features) • [Comparison](#comparison) • [Architecture](#architecture) • [Install](#install) • [Docs](#docs)
-
-</div>
-
-## Why Jig?
-
-Every agent framework claims safety. But they all stop at prompt-level guardrails — suggestions, not enforcement. Jig is different.
-
-**Jig intercepts every tool call at the code level, before execution.** Not in a prompt. Not after the fact. Before.
-
-```python
-# deepagents: "You should not delete files..." — Agent ignores this
-# Jig:
-from jig.adapters.mcp_client import ToolGuard
-ToolGuard.check("coding", "Bash(rm -rf /)")  # → False, blocked at code level
-```
-
-While other frameworks "trust the LLM" (deepagents' own words), Jig enforces boundaries that agents cannot bypass.
-
-## Quick Start
+Use Python 3.10 or later. These commands install the current GitHub version.
 
 ```bash
-pip install jig-toolguard
+git clone --branch python https://github.com/luyi14-bits/jig.git
+cd jig
+python -m venv .venv
+# Activate with .venv\Scripts\Activate.ps1 in PowerShell or source .venv/bin/activate on POSIX.
+python -m pip install -e .
+jig --list
+jig --run "Review a booking flow"
 ```
+
+Without a provider key, the bundled workflow runs offline and prints `[Mock]`. It checks the wiring and generates no model output. For a live request, configure `DEEPSEEK_API_KEY` in the environment or a private `.env` file before starting Jig. Live requests can incur charges and send prompts, role instructions and context to your provider. For code-related SDK and CLI prompts, context can include local repository symbols.
 
 ```python
 from jig import Jig
 
-# Load 11 built-in agents and run a pipeline
-app = Jig(skills_dir="./skills")
-result = app.run("Review this code for security issues")
-print(result)
+app = Jig()
+print(app.skill_count)  # 11 bundled roles
+print(app.run("Review a booking flow"))
+# In async code use await app.arun("Review a booking flow").
 ```
 
-<details>
-<summary>📺 Or run the terminal UI</summary>
+Pass `skills_dir` to Jig or set `JIG_SKILLS_DIR` to select a different skill directory. This replaces the default selection. To run a single role, follow the [standalone agent example](docs/guides/building-agents.md).
+
+## Execution and safety
+
+- Synchronous, asynchronous and streaming SOPs use one execution path. SQLite checkpoints preserve completed stages and the preceding answer across restarts.
+- A node with `requires_approval=True` pauses before execution. Approve or reject the pending step and resume the same plan. Rejection stops dependent steps. See the [approval API](docs/guides/api-reference.md).
+- Configured provider errors, incomplete responses and missing roles stop the pipeline. A retry never turns a provider failure into a simulated success.
+- ToolGuard checks role permissions and denylisted operations. Jig checks declared tools before a role runs. Integrations must also call the guard before executing external tools and honor a denial. See [ToolGuard's scope](docs/agent-firewall.md).
+- DeepSeek and OpenAI-compatible Chat Completions providers support synchronous and streaming requests. Use only trusted provider URLs and skill bundles.
+
+## Local service
 
 ```bash
-# Clone and run
-git clone https://github.com/luyi14-bits/jig.git
-cd jig
-pip install -e .
-echo "exit" | python run.py
-```
-</details>
-
-## Install
-
-```bash
-pip install jig-toolguard
+python -m pip install -e ".[server]"
+jig --server
 ```
 
-Or from source:
+The main service listens on 127.0.0.1:8000. See [the local API reference](http://127.0.0.1:8000/docs) while it is running. Keep this service on a trusted local machine. The execution and history endpoints do not provide multi-user access control.
 
-```bash
-git clone https://github.com/luyi14-bits/jig.git
-cd jig
-pip install -e .
-```
+| Request | Result |
+| --- | --- |
+| POST /execute | Send a JSON object containing a prompt and optional context. Returns a session ID, status and summary. |
+| POST /stream | Same JSON body or the prompt query parameter. Returns `node_done` events and a single terminal event. |
+| GET /status/{session_id} | Look up a recent request in this process. |
+| GET /mcp/tools and POST /mcp/call | List skills or invoke one named skill with `arguments.prompt`. |
+| GET /health and GET /metrics | Check active sessions and aggregate request timings. |
 
-Requires Python 3.10+. Set your DeepSeek API key:
-
-```bash
-export DEEPSEEK_API_KEY="sk-your-key"
-```
-
-## Features
-
-### 🛡️ Pre-execution Safety (Agent Firewall)
-Every tool call passes through three layers before execution:
-
-1. **Whitelist** — agent role must have explicit permission for the tool
-2. **Denylist** — dangerous operations (`rm -rf /`, `drop table`) globally blocked
-3. **Runtime hook** — custom validation callback
-
-No other agent framework implements code-level pre-execution interception.
-
-### 🧠 DeepSeek-Native Optimization
-- SHA-256 prefix caching (session-level byte invariance)
-- Flash-first cost-aware routing (auto-upgrade to Pro for complex tasks)
-- Automatic Function Calling repair
+The approval endpoints require `JIG_APPROVAL_TOKEN` and a matching Bearer header. Local image tools are disabled by default. Set `JIG_IMAGE_ROOT` to enable local image descriptions for relative image paths under that directory. The lightweight service (`jig --server-async`) accepts only a prompt. Both services select skill directories on the server.
 
 ### 🤖 11 Preset Agents
 | Role | Skill | Function |
@@ -110,93 +77,16 @@ No other agent framework implements code-level pre-execution interception.
 | Trinity | `Luyi14-trinity-mentors` | Architecture/requirements/code triage |
 | LOOP SOP | `Luyi14-loop-sop` | Pipeline orchestration, gates, escalation |
 
-### 🌐 Multi-Model + Streaming
-- `DeepSeekProvider` — fully optimized with caching and FC repair
-- `OpenAIProvider` — extensible interface
-- SSE streaming — `POST /stream` endpoint with real-time events
+## Development
 
-### 🔄 Loop Engineering
-- **Convergence detection** — automatic stop when output stabilizes
-- **Quality validation** — per-node output quality scoring
-- **Checkpoint resume** — crash recovery without re-running completed nodes
-- **CircuitBreaker** — 3-state (CLOSED/OPEN/HALF_OPEN) fault isolation
-
-### 🗄️ 4-Layer Memory
-| Layer | Storage | Purpose |
-|-------|---------|---------|
-| 1 | DeepSeek prefix cache | Recent N turns, zero overhead |
-| 2 | Time-window partition | Long conversation archival |
-| 3 | Embedding index | Semantic history retrieval |
-| 4 | SQLite | Cross-session persistence |
-
-### 🧩 Graph Orchestration
-- DAG-based pipeline with conditional routing, parallel branches, and self-loops
-- Replace linear SOPNode with dynamic GraphOrchestrator
-
-## Comparison
-
-| Dimension | deepagents | OpenAI SDK | LangGraph | CrewAI | PydanticAI | **Jig** |
-|-----------|:----------:|:----------:|:---------:|:------:|:----------:|:-------:|
-| **Pre-execution intercept** | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ **Code-level** |
-| **Hard constraints** | ❌ prompt | ❌ prompt | ❌ | ❌ | ❌ | ✅ **Whitelist+Denylist** |
-| **DeepSeek cache** | — | — | — | — | — | ✅ **SHA-256 prefix** |
-| **Memory** | Short | — | Checkpoint | Short | Context | ✅ **4-layer** |
-| **Graph engine** | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ **GraphOrch** |
-| **Streaming** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ **SSE** |
-| **External agent governance** | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ **Meta-Harness** |
-| **Cost governance** | — | — | — | — | — | ✅ **CostAwareRouter** |
-| **Loop engineering** | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ **LoopEngine** |
-
-## Architecture
-
-```
-Agent Firewall (Control Plane):
-  ToolGuard · LOOP SOP · CircuitBreaker · GlobalConstraints
-
-Agent Plane:
-  SkillParser → SkillRegistry → AgentFactory → Agents (SKILL.md)
-
-Orchestration Plane:
-  SOPRunner · GraphOrchestrator · LoopEngine · Memory · Checkpoint
-
-Tool Plane:
-  MCP · ModelRouter · CacheEngine · CostAwareRouter · Streaming
+```bash
+python -m pip install -e ".[test,server]"
+python -m pytest -m "not network"
+python scripts/auto_test.py
 ```
 
-## Project Structure
-
-```
-├── src/jig/           # Framework core (adapters/core/orchestrator/cli/server)
-├── tests/             # 124 test suite
-├── skills/            # 11 Agent SKILL.md definitions
-├── docs/              # Guides · Reports · Whitepapers · Blog
-│   ├── guides/        # User guides
-│   ├── reports/       # Comparison · Gap analysis · Security audits
-│   └── whitepapers/   # Technical whitepapers v1–v4
-├── examples/          # Example projects
-├── scripts/           # Utility scripts
-├── .github/           # Issue templates · PR template
-├── pyproject.toml     # Build config → pip install jig-toolguard
-└── CHANGELOG.md
-```
-
-## Roadmap
-
-| Phase | Content | Status |
-|-------|---------|:------:|
-| 1–2 | Skill→Agent mapping + DeepSeek dual-model | ✅ v0.1.0 |
-| 3–4 | Orchestrator + Checkpoint + Context | ✅ v0.2.0 |
-| 5 | Full SOP pipeline + self-test | ✅ v0.4.0 |
-| 6–8 | Memory + Config + CircuitBreaker + RiskMode | ✅ vA.0.2–3 |
-| 9 | Multi-model + Streaming | ✅ v0.5.0 |
-| 10 | Graph Engine + LoopEngine | ✅ v0.6.0 |
-| 11–12 | Meta-Harness + PyPI release | ✅ v0.6.3 |
-| 13+ | Durable Execution, OTel, Evals | ✅ v0.6.4 |
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). PRs welcome!
+The network tests require credentials and can incur model charges. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
 
 ## License
 
-MIT — Copyright (c) 2026 Jig Contributors.
+Copyright (c) 2026 Jig Contributors. This version is source-available under [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE), identified by `LicenseRef-MITNC-1.0`. Section 2 excludes Anthropic and the parties defined there. [Upstream license guidance](https://github.com/the-shop/mitnc) explains the restrictions. Third-party dependencies retain their own licenses. Earlier releases retain their original terms.

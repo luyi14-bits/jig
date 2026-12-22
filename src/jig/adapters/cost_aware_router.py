@@ -77,12 +77,12 @@ class CostAwareRouter:
         Returns:
             "flash" 或 "pro"
         """
-        if forced_model in ("pro", "flash"):
-            return forced_model
-
         if not self._budget.can_call():
             logger.warning("Token 预算超限，拒绝调用")
             return ""
+
+        if forced_model in ("pro", "flash"):
+            return forced_model
 
         # 短查询用 Flash
         if len(prompt) < 100:
@@ -92,6 +92,11 @@ class CostAwareRouter:
         # 长查询升级到 Pro
         self._upgrade_count += 1
         return "pro"
+
+    def record_usage(self, tokens: int, model: str, cache_hit: bool = False) -> None:
+        """Charge reported usage against the same budget used for routing."""
+        if tokens > 0:
+            self._budget.record_call(tokens, self.estimate_cost(tokens, model, cache_hit), cache_hit)
 
     def estimate_cost(self, tokens: int, model: str, cache_hit: bool = False) -> float:
         """估算费用。"""

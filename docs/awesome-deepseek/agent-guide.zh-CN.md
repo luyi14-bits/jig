@@ -1,99 +1,38 @@
-# 集成 Jig
+# 在 Jig 中使用 DeepSeek
 
-[English](./agent-guide.md) | [简体中文](./agent-guide.zh-CN.md) · [← Back](../README.md)
+[English](agent-guide.md) · [中文用户指南](../guides/user-guide.md)
 
-Jig 是一个 Python 多 Agent 编排框架，内置 11 个预设角色、4 层记忆架构和硬约束 Harness 层。针对 DeepSeek V4 API 做了缓存优先前缀哈希、Flash 优先成本路由和自动 Tool-Call Repair 优化。
-
-#### 1. 前置条件
-
-- Python 3.10+
-- 从 [DeepSeek 平台](https://platform.deepseek.com/api_keys) 获取 API Key
-
-#### 2. 安装
+先在没有提供方密钥的环境中安装 SDK，检查内置角色并运行本地演示。
 
 ```bash
-# 从 PyPI 安装
-pip install jig-toolguard
-
-# 或克隆仓库
-git clone https://github.com/luyi14-bits/jig.git
+git clone --branch python https://github.com/luyi14-bits/jig.git
 cd jig
-
-# 安装依赖
-pip install pydantic>=2.0 pydantic-settings>=2.0 pyyaml>=6.0
+python -m pip install -e .
+jig --list
+jig --run "分析预约流程"
 ```
 
-#### 3. 配置
+看到 `[Mock]` 表示运行了本地演示。要使用真实模型，在启动前通过进程环境变量或未纳入版本控制的本地 `.env` 配置 `DEEPSEEK_API_KEY`。真实请求会把上下文发给模型提供方，并可能收费。
 
-设置环境变量：
-
-```bash
-# Linux / macOS
-export DEEPSEEK_API_KEY="sk-your-key-here"
-
-# Windows
-set DEEPSEEK_API_KEY=sk-your-key-here
-```
-
-或在项目根目录创建 `.env` 文件：
-
-```
-DEEPSEEK_API_KEY=sk-your-key-here
-```
-
-#### 4. 首次运行
-
-```bash
-# 启动交互式群聊模式
-python run.py
-```
-
-输入 `help` 查看可用命令，或直接输入自然语言请求如 `"帮我写一个登录功能的 PRD"`。
-
-#### 5. 挂载自定义 Skill
-
-```bash
-python run.py --attach my-custom-skill
-```
-
----
-
-## DeepSeek 专有优化
-
-Jig 为 DeepSeek V4 API 专门优化：
-
-### 缓存优先前缀哈希
-
-使用 SHA-256 前缀哈希最大化 DeepSeek 的上下文缓存打折（缓存命中仅需 2% 费用）。不可变上下文前缀会冻结到 session 结束时，前缀不变时缓存命中率接近 100%。
-
-### Flash 优先成本路由
-
-所有 Agent 默认使用 `deepseek-v4-flash`。短查询（<100 token）保持 Flash；复杂任务自动升级到 `deepseek-v4-pro`。Token 预算防止成本失控。
-
-### 推理力度控制
+## 选择模型
 
 ```python
-from jig.adapters.deepseek_adapter import DeepSeekAdapter
-adapter = DeepSeekAdapter(reasoning_effort="high")  # low / medium / high
+from jig import Jig
+
+app = Jig(default_model="flash")
+print(app.run("分析预约流程"))
 ```
 
-### 自动 Tool-Call Repair
+可用 `"pro"` 指定 Pro 模型。省略 `default_model` 时由任务路由选择模型。可在启动前配置 `FLASH_MODEL`、`PRO_MODEL` 和 `DEEPSEEK_BASE_URL`。密钥会发送到配置的 API 地址，请仅使用可信地址。
 
-DeepSeek V4 的 FC 返回偶尔有格式错误（末尾逗号、未引号 key、代码块包裹）。Jig 用 4 层修复链自动处理，全部失败时优雅降级到纯文本模式。
+## 检查提示词前缀
 
-### 100 万 Token 上下文
+```python
+from jig.adapters.cache_engine import CacheEngine
 
-Jig 完整支持 DeepSeek V4 的 100 万 token 上下文窗口。
+engine = CacheEngine()
+engine.assemble_prefix(base_prompt="审查需求", language="中文")
+print(engine.stats.total_requests)
+```
 
-### 硬约束 Harness 层
-
-与纯 prompt 框架不同，Jig 通过 3 层 ToolGuard（白名单/黑名单/调用前钩子）在工具执行前拦截，5 阶段 LOOP SOP 门禁自动降级。
-
----
-
-## 定价参考
-
-| 模型 | 输入 / M tokens | 输出 / M tokens | 缓存命中 / M tokens |
-|-------|-----------------|-------------------|----------------------|
-| deepseek-v4-pro | $0.435 | $0.87 | $0.003625 |
-| deepseek-v4-flash | $0.14 | $0.28 | $0.0028 |
+本地统计反映 Jig 处理提示词前缀的情况。实际缓存优惠和计费应以提供方的用量记录为准。

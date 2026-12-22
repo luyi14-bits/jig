@@ -13,9 +13,10 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,8 @@ class AgentRuntime:
     """
 
     def __init__(self, name: str, max_retries: int = 3):
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
         self._name = name
         self._id = uuid.uuid4().hex[:12]
         # State (session, volatile)
@@ -90,8 +93,6 @@ class AgentRuntime:
         self._upgrade_history: List[str] = []
         # Timeline
         self._timeline: List[Dict] = []
-        # Lifecycle hooks
-        self._on_run: Optional[Callable] = None
 
     # ---- Properties ----
 
@@ -113,28 +114,24 @@ class AgentRuntime:
 
     @property
     def checkpoints(self) -> List[Checkpoint]:
-        return list(self._checkpoints)
+        return deepcopy(self._checkpoints)
 
     # ---- Public API ----
 
     def run(self, task: Callable, context: Optional[Dict] = None) -> AgentResult:
         """执行 Agent 任务。失败自动走 fail→summarize→upgrade→retry 闭环。"""
+        # Checkpoints and lessons survive across tasks; each run has its own budget.
+        self._retry_count = 0
+        self._upgrade_history = []
         if context:
             self._context.update(context)
 
         self._transition_to(AgentState.RUNNING)
         self._save_checkpoint("start")
 
-        while self._retry_count <= self._max_retries:
+        while True:
             try:
-                result = task(self._context) if self._on_run else task(self._context)
-                self._save_checkpoint("completed")
-                self._transition_to(AgentState.DONE)
-                return AgentResult(
-                    success=True, output=result, retries=self._retry_count,
-                    upgrade_path=list(self._upgrade_history),
-                )
-
+                result = task(self._context)
             except Exception as e:
                 self._retry_count += 1
                 self._transition_to(AgentState.FAILED)
@@ -160,8 +157,13 @@ class AgentRuntime:
                 # ----- Retry -----
                 self._transition_to(AgentState.RETRYING)
                 self._save_checkpoint(f"retry-{self._retry_count}")
-
-        return AgentResult(success=False, retries=self._retry_count)
+            else:
+                self._save_checkpoint("completed")
+                self._transition_to(AgentState.DONE)
+                return AgentResult(
+                    success=True, output=result, retries=self._retry_count,
+                    upgrade_path=list(self._upgrade_history),
+                )
 
     def pause(self) -> None:
         self._transition_to(AgentState.PAUSED)
@@ -174,7 +176,7 @@ class AgentRuntime:
         """从指定检查点恢复进度（不恢复 State 和 Memory）。"""
         for cp in self._checkpoints:
             if cp.id == cp_id:
-                self._context = dict(cp.context)
+                self._context = deepcopy(cp.context)
                 self._transition_to(AgentState.RECOVERED)
                 return True
         return False
@@ -208,9 +210,13 @@ class AgentRuntime:
     def _apply_upgrade(self, strategy: UpgradeStrategy) -> str:
         """执行升级。"""
         if strategy == UpgradeStrategy.MODEL:
-            self._context.setdefault("model", "pro")
             from ..settings import settings
-            return settings.pro_model
+            current = self._context.get("model")
+            if current in (None, "flash"):
+                self._context["model"] = "pro"
+            elif current == settings.flash_model:
+                self._context["model"] = settings.pro_model
+            return str(self._context["model"])
         elif strategy == UpgradeStrategy.POLICY:
             self._context["timeout"] = self._context.get("timeout", 30) * 2
             return f"timeout:{self._context['timeout']}s"
@@ -232,10 +238,16 @@ class AgentRuntime:
     # ---- Checkpoint (纯进度快照，不含 State/Memory) ----
 
     def _save_checkpoint(self, step: str) -> None:
+        try:
+            snapshot = deepcopy(self._context)
+        except Exception as exc:
+            # A live resource (e.g. a lock) must never cause a completed task to rerun.
+            logger.warning("%s: skipped checkpoint %s (%s)", self._name, step, type(exc).__name__)
+            return
         cp = Checkpoint(
             id=uuid.uuid4().hex[:8],
             step=step,
-            context=dict(self._context),
+            context=snapshot,
             completed=[e["to"] for e in self._timeline[-5:] if e["to"] != "failed"],
             timestamp=time.time(),
         )
@@ -256,6 +268,6 @@ class AgentRuntime:
             "retries": self._retry_count,
             "max_retries": self._max_retries,
             "checkpoints": [c.step for c in self._checkpoints],
-            "upgrades": self._upgrade_history,
+            "upgrades": list(self._upgrade_history),
             "lessons": [{"cause": l.cause, "action": l.action} for l in self._lessons],
         }

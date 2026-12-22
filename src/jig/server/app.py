@@ -1,215 +1,195 @@
-"""FastAPI 独立部署服务。
-
-提供 REST API + MCP 协议执行 SOP 管道。
-依赖（可选）：pip install fastapi uvicorn
-"""
+"""Local FastAPI service. Install with pip install "jig-toolguard[server]"."""
 
 from __future__ import annotations
 
-import json
 import logging
-import uuid
-from typing import Any, Dict, Optional
+import os
 from pathlib import Path
+import secrets
+from threading import Lock
+import time
+from typing import Any
+import uuid
+
+from .. import __version__
+from ..adapters.mcp_protocol import MCPServer
+from ..adapters.metrics import get_collector
+from ..adapters.streaming import StreamEvent
+from ..core.skill_registry import SkillRegistry
+from ..orchestrator.dispatcher import Dispatcher
+from ..orchestrator.sop_runner import SOPRunner
+from ..skill_paths import resolve_skills_dir
 
 logger = logging.getLogger(__name__)
 
-# FastAPI 是可选依赖
 try:
-    from fastapi import FastAPI, HTTPException
-    from pydantic import BaseModel
+    from fastapi import FastAPI, Header, HTTPException, Query
+    from fastapi.responses import PlainTextResponse, StreamingResponse
+except ImportError:
+    app = None
+else:
+    from pydantic import BaseModel, ConfigDict, Field, model_validator
+    import json
 
-    app = FastAPI(title="Jig Agent Firewall API", version="v0.6.4")
+    app = FastAPI(title="Jig Agent Firewall API", version=__version__)
 
     class ExecuteRequest(BaseModel):
-        prompt: str = ""
-        context: Dict[str, Any] = {}
+        model_config = ConfigDict(extra="forbid")
+        prompt: str = Field(min_length=1, max_length=102400, pattern=r"\S")
+        context: dict[str, Any] = Field(default_factory=dict)
+
+        @model_validator(mode="after")
+        def validate_combined_size(self):
+            if self.context:
+                combined = self.prompt + "\n\n[请求上下文]\n" + json.dumps(self.context, ensure_ascii=False)
+                if len(combined) > 102400:
+                    raise ValueError("Prompt and context exceed the combined limit")
+            return self
 
     class StatusResponse(BaseModel):
         session_id: str
         status: str
-        result: Optional[Dict[str, Any]] = None
-
-    # 内存会话存储（生产环境应使用 Redis）
-    _sessions: Dict[str, Dict[str, Any]] = {}
-
-    @app.post("/execute")
-    async def execute(request: ExecuteRequest) -> StatusResponse:
-        """接受用户输入并执行 SOP 管道。"""
-        session_id = f"sess_{uuid.uuid4().hex[:12]}"
-        _sessions[session_id] = {"status": "running", "prompt": request.prompt, "context": request.context}
-        logger.info("任务已入队: session=%s", session_id)
-        try:
-            from ..orchestrator.dispatcher import Dispatcher
-            from ..core.skill_registry import SkillRegistry
-            from ..core.agent_factory import AgentFactory
-            registry = SkillRegistry()
-            skills_dir = Path("skills")
-            if skills_dir.exists():
-                registry.register_skill_dir(str(skills_dir))
-                registry.load_all()
-            factory = AgentFactory(registry)
-            d = Dispatcher(registry, factory)
-            result = d.handle(request.prompt)
-            _sessions[session_id]["status"] = "completed"
-            _sessions[session_id]["result"] = {"summary": result, "session": session_id}
-        except Exception as e:
-            logger.error("执行失败: %s", e)
-            _sessions[session_id]["status"] = "failed"
-            _sessions[session_id]["result"] = {"error": str(e)}
-        return StatusResponse(session_id=session_id, status=_sessions[session_id]["status"], result=_sessions[session_id].get("result"))
-
-    @app.get("/mcp/tools")
-    async def list_mcp_tools():
-        """返回 MCP 协议格式的可用工具列表（含视觉/图像工具）。"""
-        try:
-            from ..adapters.mcp_protocol import MCPServer
-            from ..core.skill_registry import SkillRegistry
-            registry = SkillRegistry()
-            skills_dir = Path("skills")
-            if skills_dir.exists():
-                registry.register_skill_dir(str(skills_dir))
-                registry.load_all()
-            server = MCPServer(registry)
-            tools = server.list_tools()
-            # 附加内置工具（接线 VisionTool / ImageReader）
-            tools.extend([
-                {"name": "vision.describe_image", "description": "描述图片内容（本地视觉引擎）"},
-                {"name": "image.read", "description": "读取图片并返回描述（OpenAI视觉）"},
-            ])
-            return {"tools": tools}
-        except Exception as e:
-            return {"tools": [], "error": str(e)}
+        result: dict[str, Any] | None = None
 
     class MCPCallRequest(BaseModel):
         name: str
-        arguments: Dict[str, Any] = {}
+        arguments: dict[str, Any] = Field(default_factory=dict)
 
-    @app.post("/mcp/call")
-    async def mcp_call_tool(req: MCPCallRequest):
-        """调用指定 Agent 工具。"""
+    # Only retain recent summaries. Never retain the original prompt or raw exceptions.
+    _sessions: dict[str, StatusResponse] = {}
+    _lock = Lock()
+    _history_limit = 256
+
+    @app.post("/execute")
+    def execute(request: ExecuteRequest) -> StatusResponse:
+        """Run blocking model work in FastAPI's worker pool."""
+        sid = f"sess_{uuid.uuid4().hex}"
+        with _lock:
+            _sessions[sid] = StatusResponse(session_id=sid, status="running")
+        start = time.monotonic()
         try:
-            from ..adapters.mcp_protocol import MCPServer
-            from ..core.skill_registry import SkillRegistry
-            registry = SkillRegistry()
-            skills_dir = Path("skills")
-            if skills_dir.exists():
-                registry.register_skill_dir(str(skills_dir))
-                registry.load_all()
-            server = MCPServer(registry)
-            result = server.call_tool(req.name, req.arguments)
-            # 内置视觉/图像工具（接线 VisionTool + ImageReader）
-            if req.name == "vision.describe_image":
-                from ..contrib.vision_tool import VisionTool
-                vt = VisionTool()
-                result = vt.run(req.arguments.get("path", ""))
-            elif req.name == "image.read":
-                from ..contrib.image_reader import ImageReader
-                ir = ImageReader()
-                result = ir.read(req.arguments.get("path", ""), req.arguments.get("prompt", "请详细描述这张图片的内容"))
-            return {"result": result}
-        except Exception as e:
-            return {"error": str(e)}
-
-    from fastapi.responses import StreamingResponse
+            dispatch = Dispatcher().dispatch(request.prompt, include_repo=False, context=request.context)
+            result = StatusResponse(session_id=sid, status=dispatch.status,
+                                    result={"summary": dispatch.summary, "session": sid})
+        except Exception as exc:
+            logger.error("Execution failed (%s): %s", sid, type(exc).__name__)
+            result = StatusResponse(session_id=sid, status="failed", result={"error": "Execution failed"})
+        with _lock:
+            _sessions[sid] = result
+            while len(_sessions) > _history_limit:
+                oldest = next((k for k, v in _sessions.items() if v.status != "running"), None)
+                if oldest is None:
+                    break
+                del _sessions[oldest]
+        get_collector().record("execute", (time.monotonic() - start) * 1000, result.status == "failed")
+        return result
 
     @app.post("/stream")
-    async def stream_endpoint(prompt: str = ""):
-        """SSE 流式端点 — 逐节点返回执行事件。"""
-        from ..orchestrator.dispatcher import Dispatcher
-        from ..core.skill_registry import SkillRegistry
-        from ..core.agent_factory import AgentFactory
-        from ..adapters.streaming import StreamManager, StreamEvent
+    def stream_endpoint(request: ExecuteRequest | None = None,
+                        prompt: str | None = Query(None, min_length=1, max_length=102400, pattern=r"\S")):
+        """Use the original query argument or a JSON request body, never both."""
+        if (request is None) == (prompt is None):
+            raise HTTPException(422, "Supply a prompt in either the JSON body or the query")
+        request = request or ExecuteRequest(prompt=prompt)
+
+        def events():
+            try:
+                yield from Dispatcher().handle_stream(request.prompt, context=request.context)
+            except Exception as exc:
+                logger.error("Stream failed: %s", type(exc).__name__)
+                yield str(StreamEvent("error", {"error": "Execution failed"}))
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    def _mcp_server():
         registry = SkillRegistry()
-        sd = Path("skills")
-        if sd.exists():
-            registry.register_skill_dir(str(sd))
-            registry.load_all()
-        factory = AgentFactory(registry)
-        d = Dispatcher(registry, factory)
-        stream = StreamManager()
-        queue = []
+        registry.register_skill_dir(resolve_skills_dir())
+        registry.load_all()
+        return MCPServer(registry)
 
-        async def event_generator():
-            def subscribe():
-                q: list = []
-                stream._subscribers.append(q)
-                return q
-            q = subscribe()
-            import asyncio
-            for event in d.handle_stream(prompt):
-                stream.publish(event.get("event", "node"), event)
-                while q:
-                    yield str(q.pop(0))
-                await asyncio.sleep(0.01)
-            yield "event: done\ndata: {}\n\n"
+    @app.get("/mcp/tools")
+    def list_mcp_tools():
+        tools = _mcp_server().list_tools()
+        if os.getenv("JIG_IMAGE_ROOT"):
+            tools.append({"name": "vision.describe_image", "description": "Describe a local image"})
+        return {"tools": tools}
 
-        return StreamingResponse(event_generator(), media_type="text/event-stream")
+    def _image_path(value: str) -> Path:
+        root = os.getenv("JIG_IMAGE_ROOT")
+        if not root:
+            raise HTTPException(403, "Local image tools are disabled")
+        if not isinstance(value, str) or not value or Path(value).anchor:
+            raise HTTPException(422, "Expected a relative image path")
+        base = Path(root).resolve()
+        path = (base / value).resolve()
+        if not path.is_relative_to(base) or path.suffix.lower() not in {".jpeg", ".jpg", ".png", ".webp"}:
+            raise HTTPException(403, "Image outside permitted scope")
+        if not path.is_file():
+            raise HTTPException(404, "Image not found")
+        if path.stat().st_size > 10 * 1024 * 1024:
+            raise HTTPException(413, "Image exceeds 10 MiB")
+        return path
+
+    @app.post("/mcp/call")
+    def mcp_call_tool(req: MCPCallRequest):
+        if req.name in {"vision.describe_image", "image.read"}:
+            path = _image_path(req.arguments.get("path"))
+            if req.name == "image.read":
+                # There is no configured external vision router in this service.
+                raise HTTPException(503, "External vision provider not configured")
+            from ..contrib.vision_tool import VisionTool
+            return {"result": VisionTool().analyze(str(path))}
+        reply = _mcp_server().invoke(req.name, req.arguments)
+        if "error" in reply:
+            code = {"not_found": 404, "invalid": 422}.get(reply["status"], 502)
+            raise HTTPException(code, reply["error"])
+        return reply
 
     @app.get("/status/{session_id}")
-    async def get_status(session_id: str) -> StatusResponse:
-        """查询执行状态。"""
-        session = _sessions.get(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return StatusResponse(
-            session_id=session_id,
-            status=session["status"],
-            result=session.get("result"),
-        )
-
-    # ---- FastAPI 增强端点 (IDEA-035) ----
+    def get_status(session_id: str) -> StatusResponse:
+        with _lock:
+            session = _sessions.get(session_id)
+        if session is None:
+            raise HTTPException(404, "Session not found")
+        return session
 
     @app.get("/health")
-    async def health():
-        """健康检查 + 版本信息。"""
-        return {
-            "status": "ok",
-            "version": "v0.6.4",
-            "sessions_active": len(_sessions),
-        }
+    def health():
+        with _lock:
+            active = sum(item.status == "running" for item in _sessions.values())
+        return {"status": "ok", "version": app.version, "sessions_active": active}
 
     @app.get("/metrics")
-    async def metrics():
-        """Prometheus 格式运行时指标（接线 MetricsCollector）。"""
-        from fastapi.responses import PlainTextResponse
-        from ..adapters.metrics import get_collector
+    def metrics():
         return PlainTextResponse(get_collector().metrics_text())
 
-    @app.post("/approve")
-    async def approve(session_id: str):
-        """HITL 批准节点继续执行。"""
-        from ..orchestrator.sop_runner import SOPRunner
+    def _decide(session_id: str, authorization: str | None, approved: bool):
+        token = os.getenv("JIG_APPROVAL_TOKEN")
+        if not token or not secrets.compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
+            raise HTTPException(403, "Approval access denied")
         runner = SOPRunner()
-        node = runner.approve(session_id)
-        if node:
-            return {"status": "approved", "node": node}
-        raise HTTPException(status_code=404, detail="No pending HITL session")
+        node = runner.approve(session_id) if approved else runner.reject(session_id)
+        if node is None:
+            raise HTTPException(404, "No pending HITL session")
+        return {"status": "approved" if approved else "rejected", "node": node}
+
+    @app.post("/approve")
+    def approve(session_id: str, authorization: str | None = Header(None)):
+        return _decide(session_id, authorization, True)
 
     @app.post("/reject")
-    async def reject(session_id: str):
-        """HITL 拒绝节点，跳过执行。"""
-        from ..orchestrator.sop_runner import SOPRunner
-        runner = SOPRunner()
-        node = runner.reject(session_id)
-        if node:
-            return {"status": "rejected", "node": node}
-        raise HTTPException(status_code=404, detail="No pending HITL session")
+    def reject(session_id: str, authorization: str | None = Header(None)):
+        return _decide(session_id, authorization, False)
 
     @app.get("/sessions")
-    async def list_sessions():
-        """查看所有活跃 session。"""
-        return {"sessions": [{"id": k, "status": v.get("status")} for k, v in _sessions.items()]}
+    def list_sessions():
+        with _lock:
+            return {"sessions": [{"id": k, "status": v.status} for k, v in _sessions.items()]}
 
-    # ---- End FastAPI 增强 ----
 
-    def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
-        """启动 FastAPI 服务。"""
-        import uvicorn
-        uvicorn.run(app, host=host, port=port)
-
-except ImportError:
-    logger.warning("FastAPI 未安装，独立部署模式不可用。安装: pip install fastapi uvicorn")
-
-    def run_server(host: str = "0.0.0.0", port: int = 8000) -> None:
-        raise ImportError("FastAPI 未安装，请运行: pip install fastapi uvicorn")
+def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
+    if app is None:
+        raise ImportError("Install jig-toolguard[server] to run the HTTP service")
+    import uvicorn
+    uvicorn.run(app, host=host, port=port)

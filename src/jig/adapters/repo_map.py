@@ -1,163 +1,201 @@
-"""Repo Map — AST 代码图谱 + PageRank 符号排名。
-
-第 2 层压缩：将代码库提取为关键符号定义，替代原始源码。
-参考 Aider Repo Map 的 tree-sitter + PageRank 方案。
-"""
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+"""Bounded repository symbol summaries with import-based PageRank."""
 
 from __future__ import annotations
 
-import re
 import logging
+import os
+import re
+import stat
+from collections.abc import Iterator
+from importlib.util import resolve_name
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
-from collections import defaultdict
 
 logger = logging.getLogger(__name__)
 
-# 简单 Python 源码解析（纯 re，不依赖 tree-sitter）
-# 生产环境可换成 tree-sitter-python 以获得更高精度
+_IGNORED = {
+    ".git", ".hg", ".svn", ".venv", "venv", ".virtualenv", ".tox", ".nox",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache", "__pycache__",
+    "__pypackages__", "site-packages", "node_modules", ".eggs", "build", "dist",
+}
+_MAX_SOURCE_BYTES = 1024 * 1024
+
+
+def _is_link(info: os.stat_result) -> bool:
+    # Windows junctions may be reported as directories even with follow_symlinks=False.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _sources(root: Path, suffix: str) -> Iterator[tuple[Path, str]]:
+    """Prune before descent, including junctions, and never read an oversized file."""
+    try:
+        if _is_link(root.lstat()):
+            return
+    except OSError:
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        children = []
+        for entry in entries:
+            name = entry.name.casefold()
+            if name in _IGNORED or name.endswith((".egg-info", ".dist-info")):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False) and not name.endswith(suffix):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if _is_link(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    children.append(Path(entry.path))
+                elif stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_SOURCE_BYTES:
+                    with open(entry.path, "rb") as stream:
+                        data = stream.read(info.st_size + 1)
+                    if len(data) == info.st_size:
+                        yield Path(entry.path), data.decode("utf-8-sig", errors="replace")
+            except OSError:
+                continue
+        pending.extend(reversed(children))
 
 
 class PySymbolExtractor:
-    """Python 源码符号提取器。"""
+    """Extract top-level declarations and common single-line Python imports."""
 
-    # 正则: 函数定义 / 类定义 / 方法定义 / 顶层导入
-    RE_FUNC = re.compile(r"^(?:async\s+)?def\s+(\w+)\s*\(", re.MULTILINE)
-    RE_CLASS = re.compile(r"^class\s+(\w+)", re.MULTILINE)
-    RE_METHOD = re.compile(r"^\s+async?\s+def\s+(\w+)\s*\(", re.MULTILINE)
-    RE_IMPORT = re.compile(r"^(?:from\s+(\S+)\s+)?import\s+(\S+)", re.MULTILINE)
+    RE_FUNC = re.compile(r"^(?:async[ \t]+)?def[ \t]+(\w+)[ \t]*\(", re.MULTILINE)
+    RE_CLASS = re.compile(r"^class[ \t]+(\w+)", re.MULTILINE)
+    RE_IMPORT = re.compile(r"^(?:from[ \t]+([\w.]+)[ \t]+)?import[ \t]+([^\r\n#]+)", re.MULTILINE)
 
     @classmethod
-    def extract(cls, source: str, filepath: str = "") -> List[str]:
-        """提取源码中的符号定义列表。"""
-        symbols = []
-        for match in cls.RE_CLASS.finditer(source):
-            symbols.append(f"class {match.group(1)}")
-        for match in cls.RE_FUNC.finditer(source):
-            symbols.append(f"def {match.group(1)}")
-        for match in cls.RE_IMPORT.finditer(source):
-            from_ = match.group(1)
-            what = match.group(2)
-            symbols.append(f"import {from_}.{what}" if from_ else f"import {what}")
+    def extract(cls, source: str, filepath: str = "") -> list[str]:
+        symbols = [f"class {name}" for name in cls.RE_CLASS.findall(source)]
+        symbols.extend(f"def {name}" for name in cls.RE_FUNC.findall(source))
+        for module, names in cls.RE_IMPORT.findall(source):
+            prefix = module + "." if module and not module.endswith(".") else module
+            for item in names.strip(" \t()").split(","):
+                name = item.strip().split(maxsplit=1)
+                if name:
+                    symbols.append(f"import {prefix}{name[0]}")
+            if module and names.strip() == "(":
+                symbols.append(f"import {module}")
         return symbols
 
 
 class RepoMapBuilder:
-    """Repo Map 构建器 — 提取仓库关键符号，PageRank 排序后输出最高优先级片段。
-
-    Usage:
-        builder = RepoMapBuilder()
-        top_symbols = builder.build(Path("src"), token_budget=1024)
-    """
+    """Extract and rank local Python symbols using a sparse import graph."""
 
     def __init__(self) -> None:
-        self._rank: Dict[str, float] = defaultdict(float)
-        self._graph: Dict[str, Set[str]] = defaultdict(set)
+        self._rank: dict[str, float] = {}
+        self._graph: dict[str, set[str]] = {}
 
     def build(self, root_dir: Path, token_budget: int = 1024) -> str:
-        """构建 Repo Map。
-
-        1. 递归扫描 .py 文件
-        2. 提取符号 + 构建 import 依赖图
-        3. PageRank 迭代
-        4. 按 token 预算输出 Top-K
-        """
-        if not root_dir.exists():
+        """Return the highest-ranked definitions, estimating four characters per token."""
+        self._rank.clear()
+        self._graph.clear()
+        if token_budget <= 0:
+            return ""
+        root_dir = Path(root_dir).absolute()
+        if not root_dir.is_dir():
             return "[Repo Map] 目录不存在"
 
-        # 扫描文件
-        all_symbols: Dict[str, List[str]] = {}
-        for py_file in sorted(root_dir.rglob("*.py")):
-            if "site-packages" in str(py_file) or py_file.name == "__init__.py":
-                continue
-            try:
-                source = py_file.read_text(encoding="utf-8", errors="replace")
-                syms = PySymbolExtractor.extract(source, str(py_file))
-                if syms:
-                    rel_path = py_file.relative_to(root_dir.parent)
-                    all_symbols[str(rel_path)] = syms
-            except Exception:
-                continue
-
+        all_symbols = {}
+        for path, source in _sources(root_dir, ".py"):
+            symbols = PySymbolExtractor.extract(source, str(path))
+            if symbols:
+                all_symbols[path.relative_to(root_dir.parent).as_posix()] = symbols
         if not all_symbols:
             return "[Repo Map] 未找到符号"
 
-        # 构建 import 依赖图 → PageRank
         self._build_graph(all_symbols)
-        self._page_rank(iterations=10)
-
-        # 按排名排序
-        ranked_files = sorted(self._rank.items(), key=lambda x: -x[1])
-        ranked_files = [f for f in ranked_files if f[0] in all_symbols]
-
-        # 按 token 预算输出
-        output_parts = []
-        budget = 0
-        for filepath, score in ranked_files:
-            symbols = all_symbols.get(filepath, [])
-            for sym in symbols:
-                estimated_tokens = len(sym) / 4 + 5  # 粗略估算
-                if budget + estimated_tokens > token_budget:
+        self._page_rank()
+        ranked = sorted(self._rank, key=lambda path: (-self._rank[path], path))
+        remaining = token_budget * 4
+        output = []
+        for path in ranked:
+            if remaining < 8:
+                break
+            for symbol in all_symbols[path]:
+                size = len(path) + 1 + len(symbol) + bool(output)
+                if size > remaining:
                     break
-                output_parts.append(f"{filepath}:{sym}")
-                budget += estimated_tokens
-
-        result = "\n".join(output_parts)
-        logger.info(
-            "Repo Map 构建完成: %d 个符号, %d 文件, %.0f tokens",
-            len(output_parts),
-            len(ranked_files),
-            budget,
-        )
-        return result
+                output.append(f"{path}:{symbol}")
+                remaining -= size
+        logger.info("Repo Map 构建完成: %d 个符号, %d 文件", len(output), len(ranked))
+        return "\n".join(output)
 
     def build_for_skills(self, skill_dir: Path) -> str:
         """为 skill 目录构建符号索引（提取 SKILL.md 中的关键声明）。"""
-        if not skill_dir.exists():
+        if not skill_dir.is_dir():
             return "[Repo Map] Skill 目录不存在"
         parts = []
-        for md_file in sorted(skill_dir.rglob("SKILL.md")):
-            try:
-                content = md_file.read_text(encoding="utf-8")
-                # 提取 frontmatter 中的 name/description
-                name_match = re.search(r"^name:\s*\"(.+?)\"", content, re.MULTILINE)
-                desc_match = re.search(r"^description:\s*\"(.+?)\"", content, re.MULTILINE)
-                agent_match = re.search(r"^agent_name:\s*\"(.+?)\"", content, re.MULTILINE)
-                if name_match:
-                    a_name = agent_match.group(1) if agent_match else name_match.group(1)
-                    desc = desc_match.group(1) if desc_match else ""
-                    parts.append(f"[skill] {a_name} ({name_match.group(1)}): {desc[:60]}")
-            except Exception:
+        for path, content in _sources(skill_dir, "skill.md"):
+            if path.name.casefold() != "skill.md":
                 continue
+            name_match = re.search(r'^name:\s*"(.+?)"', content, re.MULTILINE)
+            desc_match = re.search(r'^description:\s*"(.+?)"', content, re.MULTILINE)
+            agent_match = re.search(r'^agent_name:\s*"(.+?)"', content, re.MULTILINE)
+            if name_match:
+                a_name = agent_match.group(1) if agent_match else name_match.group(1)
+                desc = desc_match.group(1) if desc_match else ""
+                parts.append(f"[skill] {a_name} ({name_match.group(1)}): {desc[:60]}")
         return "\n".join(parts) if parts else "[Repo Map] 未找到 SKILL.md"
 
-    def _build_graph(self, all_symbols: Dict[str, List[str]]) -> None:
-        """从 import 关系构建有向图。"""
-        for filepath, symbols in all_symbols.items():
-            for sym in symbols:
-                if sym.startswith("import "):
-                    # import x.y → 指向被导入的模块
-                    target = sym.replace("import ", "").split(".")[0]
-                    for other in all_symbols:
-                        if target in other:
-                            self._graph[filepath].add(other)
+    def _build_graph(self, all_symbols: dict[str, list[str]]) -> None:
+        """Index exact module aliases once, including a conventional src/ layout."""
+        self._graph = {path: set() for path in all_symbols}
+        modules = {}
+        packages = {}
+        for path in all_symbols:
+            stem = path.replace("\\", "/").removesuffix(".py")
+            module = stem.removesuffix("/__init__")
+            full_name = module.replace("/", ".")
+            packages[path] = stem.replace("/", ".").rpartition(".")[0]
+            modules[full_name] = path
+            _, _, relative = module.partition("/")
+            if relative:
+                modules.setdefault(relative.replace("/", "."), path)
+                if relative.startswith("src/"):
+                    modules.setdefault(relative[4:].replace("/", "."), path)
+
+        for path, symbols in all_symbols.items():
+            for symbol in symbols:
+                if not symbol.startswith("import "):
+                    continue
+                name = symbol[7:]
+                if name.startswith("."):
+                    try:
+                        name = resolve_name(name, packages[path])
+                    except ImportError:
+                        continue
+                # "from pkg.mod import value" may name a submodule or an attribute.
+                target = modules.get(name) or modules.get(name.rpartition(".")[0])
+                if target and target != path:
+                    self._graph[path].add(target)
 
     def _page_rank(self, iterations: int = 10, damping: float = 0.85) -> None:
-        """简化 PageRank 计算。"""
-        files = list(self._graph.keys()) if self._graph else []
-        if not files:
+        """Each round visits every file and local edge once, including dangling nodes."""
+        count = len(self._graph)
+        if not count:
+            self._rank = {}
             return
-        n = len(files)
-        # 没有图时给均匀分
-        for f in files:
-            self._rank[f] = 1.0 / n
-        if not self._graph:
+        self._rank = dict.fromkeys(self._graph, 1.0 / count)
+        if not any(self._graph.values()):
             return
-
+        sinks = [path for path, edges in self._graph.items() if not edges]
         for _ in range(iterations):
-            new_rank = defaultdict(float)
-            for f in files:
-                incoming = [src for src, targets in self._graph.items() if f in targets]
-                rank_sum = sum(self._rank[src] / max(len(self._graph[src]), 1) for src in incoming)
-                new_rank[f] = (1 - damping) / n + damping * rank_sum
-            self._rank = new_rank
+            dangling = sum(self._rank[path] for path in sinks)
+            base = (1 - damping + damping * dangling) / count
+            scores = dict.fromkeys(self._graph, base)
+            for path, targets in self._graph.items():
+                if targets:
+                    share = damping * self._rank[path] / len(targets)
+                    for target in targets:
+                        scores[target] += share
+            self._rank = scores

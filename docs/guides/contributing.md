@@ -1,30 +1,21 @@
 # Contributing to Jig
 
-Thanks for your interest in contributing! Jig is an open-source multi-agent orchestration framework.
+Jig is source-available under [MITNC-1.0 (MIT + NO CLAUDE)](https://github.com/luyi14-bits/jig/blob/python/LICENSE), identified by `LicenseRef-MITNC-1.0`. Review the license, including section 2, before contributing.
 
-## Getting Started
+## Set up a checkout
 
 ```bash
-git clone https://github.com/luyi14-bits/jig.git
+git clone --branch python https://github.com/luyi14-bits/jig.git
 cd jig
-pip install -e .
-pytest
+python -m pip install -e ".[server,test]"
+python -m pytest -q -m "not network"
 ```
 
-## Pull Request Process
+Use an isolated virtual environment and leave provider credentials unset for offline tests. Live smoke tests require separate setup and may incur charges.
 
-1. Run `pytest tests/` to confirm all tests pass
-2. Update `CHANGELOG.md` if adding features
-3. Keep PRs focused on a single change
+## Prepare a change
 
-## Code Style
-
-- Python 3.10+ type annotations required
-- Follow existing patterns in the codebase
-- Public API changes must update `__init__.py` exports
-
-## Testing
-
-- All new features need tests
-- Run `python -m pytest tests/ -q` before submitting
-- Smoke tests requiring API key are in `test_smoke_live.py` (skipped without key)
+- Include regression tests for fixes and new behavior.
+- Keep public exports, examples and the changelog in sync with code changes.
+- Use Python 3.10-compatible syntax and type annotations.
+- Target the `python` branch and describe the tests you ran.

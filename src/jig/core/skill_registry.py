@@ -1,6 +1,6 @@
 """Skill 注册表 — 加载、验证、注册 Skill 定义。
 
-SkillRegistry 是全局单例，维护所有已加载 skill 的索引。
+每个实例独立维护技能索引，可显式注入以复用。
 遵循第八荣（API 调用走封装层）：所有 SKILL.md 访问都必须通过注册表。
 """
 
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class SkillRegistry:
-    """全局 Skill 注册表（单例模式）。
+    """独立的 Skill 注册表。
 
     负责：
     - 从文件系统加载 SKILL.md
@@ -25,20 +25,9 @@ class SkillRegistry:
     - 提供按名称/标签/模型查询
     """
 
-    _instance: Optional["SkillRegistry"] = None
-
-    def __new__(cls) -> "SkillRegistry":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-
     def __init__(self) -> None:
-        if self._initialized:
-            return
         self._skills: Dict[str, SkillDef] = {}
         self._skill_dirs: List[Path] = []
-        self._initialized = True
 
     def register_skill_dir(self, directory: str | Path) -> None:
         """注册一个技能目录（递归搜索 SKILL.md）。
@@ -50,7 +39,9 @@ class SkillRegistry:
         if not path.is_dir():
             logger.warning("技能目录不存在，跳过: %s", directory)
             return
-        self._skill_dirs.append(path)
+        path = path.resolve()
+        if path not in self._skill_dirs:
+            self._skill_dirs.append(path)
 
     def load_all(self) -> int:
         """加载所有已注册目录中的 skill。
@@ -58,18 +49,16 @@ class SkillRegistry:
         Returns:
             成功加载的 skill 数量。
         """
-        count = 0
         for skill_dir in self._skill_dirs:
-            skill_files = list(skill_dir.rglob("SKILL.md"))
+            skill_files = sorted(skill_dir.rglob("SKILL.md"))
             for skill_file in skill_files:
                 try:
                     skill_def = SkillParser.parse_file(skill_file)
                     self._skills[skill_def.name] = skill_def
-                    count += 1
                     logger.info("已加载 skill: %s (from %s)", skill_def.name, skill_file)
                 except SkillParseError as e:
                     logger.error("Skill 解析失败 [%s]: %s", skill_file, e)
-        return count
+        return self.count()
 
     def load_single(self, filepath: str | Path) -> SkillDef:
         """加载单个 SKILL.md 文件并注册。
@@ -135,7 +124,7 @@ class SkillRegistry:
     def list_market_installed(self) -> List[str]:
         """列出已通过市场安装的 skill 包。"""
         from ..contrib.plugin_market import PluginMarket
-        market = PluginMarket()
+        market = PluginMarket(install_dir=self._skill_dirs[0] if self._skill_dirs else "./skills")
         return market.list_installed()
 
     def list_by_tag(self, tag: str) -> List[SkillDef]:
