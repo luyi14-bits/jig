@@ -10,6 +10,8 @@
 
 [受限进程与 SDK 示例](docs/sandbox.md) · [产品方向与版本规划](docs/roadmap.md) · [执行策略](docs/firewall.md) · [工作流与恢复](docs/engine.md) · [MCP 和 A2A](docs/protocols.md) · [并发图](docs/graph.md) · [Windows 桌面](desktop/README.md) · [0.10 验收](crates/jig-sdk/README.md#验收)
 
+`main` 是默认分支，包含 Rust 核心和独立 SDK。Python 版本维护在 [`sdk/python`](https://github.com/luyi14-bits/jig/tree/sdk/python)，[`sdk/typescript`](https://github.com/luyi14-bits/jig/tree/sdk/typescript) 为 TypeScript SDK 预留，目前仅含许可证。
+
 ## 先选接入方式
 
 | 要保护的对象 | 接入方式 | 能验证的边界 |
@@ -26,7 +28,7 @@ Windows 开发者可在源码目录运行 `cargo run --release --locked --exampl
 在安装了 Rust 的机器上使用 PowerShell。Windows 便携包用户可直接将 `$jig` 指向解压后的 `jig.exe`，从创建临时目录开始。
 
 ```powershell
-git clone -b rust https://github.com/luyi14-bits/jig.git
+git clone --branch main https://github.com/luyi14-bits/jig.git
 Set-Location jig
 cargo build --release --locked
 $jig = (Resolve-Path .\target\release\jig.exe).Path
@@ -77,7 +79,7 @@ $job = & $jig --root $work.FullName --pause coding run "Plan a small release" | 
 
 ## 源码和验证
 
-本分支的 Rust SDK 和 CLI 为 0.10.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
+本分支的 Rust SDK 和 CLI 为 0.10.0。桌面控制台仍为 0.8.0，进程隔离目前通过 SDK 和 CLI 接入。CLI、策略、工作流、模型传输、协议服务与桌面后端共享同一个 Rust 库。桌面前端使用 React 和 TypeScript。构建 CLI 无需安装 Python 或 Node。现有 [Python 版本](https://github.com/luyi14-bits/jig/tree/sdk/python) 保持独立，两个版本的 API 和存储格式不同。请使用独立的工作区。
 
 ```powershell
 cargo fmt --all -- --check
