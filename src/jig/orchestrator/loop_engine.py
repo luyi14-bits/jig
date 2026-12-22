@@ -86,6 +86,10 @@ class QualityValidator:
     def __init__(self, validators: Optional[List[Callable]] = None):
         self._validators = validators or []
 
+    @property
+    def configured(self) -> bool:
+        return bool(self._validators)
+
     def validate(self, result: Any, context: Dict[str, Any]) -> Tuple[bool, float, str]:
         """评估结果质量。
         
@@ -97,23 +101,26 @@ class QualityValidator:
         
         scores = []
         messages = []
+        accepted = True
         for v in self._validators:
             try:
                 passed, score, msg = v(result, context)
+                accepted = accepted and bool(passed)
                 scores.append(score)
                 messages.append(msg)
             except Exception as e:
                 logger.warning("Validator failed: %s", e)
+                accepted = False
                 scores.append(0.0)
                 messages.append(str(e))
 
         avg_score = sum(scores) / len(scores) if scores else 0.0
-        all_passed = avg_score >= 0.7
+        all_passed = accepted and avg_score >= 0.7
         return all_passed, avg_score, "; ".join(messages)
 
 
 class CheckpointManager:
-    """检查点管理器 — 持久化 Loop 执行状态。"""
+    """In-memory loop snapshots. Durable SOPs use SQLiteCheckpointStore."""
 
     def __init__(self, granularity: CheckpointGranularity = CheckpointGranularity.TASK):
         self._granularity = granularity
@@ -147,15 +154,16 @@ class CheckpointManager:
 class LoopEngine:
     """框架级 Loop Engine。
     
-    将 SOP 管道的每个阶段包装为可配置的 Loop 单元，
-    支持递归分解、收敛检测、检查点恢复、事件回放。
+    独立迭代执行器。仅在显式配置验证器后判断收敛，支持进程内快照和事件回放。
     """
 
-    def __init__(self, config: Optional[LoopConfig] = None):
+    def __init__(self, config: Optional[LoopConfig] = None, *, validators=None):
         self._config = config or LoopConfig()
+        if self._config.max_iterations < 1:
+            raise ValueError("max_iterations must be positive")
         self._events: List[LoopEvent] = []
         self._convergence = ConvergenceDetector(self._config.convergence_threshold)
-        self._validator = QualityValidator()
+        self._validator = QualityValidator(validators)
         self._checkpoints = CheckpointManager(self._config.checkpoint_granularity)
         self._status = LoopStatus.RUNNING
         self._iteration = 0
@@ -190,6 +198,8 @@ class LoopEngine:
         Returns:
             执行结果
         """
+        if self._status != LoopStatus.RUNNING or self._iteration >= self._config.max_iterations:
+            raise RuntimeError("Loop is stopped or exhausted")
         self._log_event("start", "loop", {"task": task.__name__ if hasattr(task, "__name__") else "anonymous"})
 
         while self._status == LoopStatus.RUNNING and self._iteration < self._config.max_iterations:
@@ -205,12 +215,14 @@ class LoopEngine:
                 return None
 
             # 质量评估
+            if self._status == LoopStatus.MANUAL_STOP:
+                break
             if self._config.auto_validate:
                 passed, score, msg = self._validator.validate(result, context)
-                self._convergence.add_score(score)
+                self._convergence.add_score(score if passed else 0.0)
                 self._log_event("validate", "loop", {"score": score, "message": msg})
 
-                if self._convergence.is_converged():
+                if passed and self._validator.configured and self._convergence.is_converged():
                     logger.info("Loop converged at iteration %d (score=%.2f)", self._iteration, score)
                     self._status = LoopStatus.CONVERGED
                     self._log_event("stop", "loop", {"reason": "converged", "score": score})
@@ -220,7 +232,7 @@ class LoopEngine:
             if self._checkpoints.should_checkpoint("node"):
                 self._checkpoints.save(f"iter-{self._iteration}", result)
 
-        if self._iteration >= self._config.max_iterations:
+        if self._status == LoopStatus.RUNNING and self._iteration >= self._config.max_iterations:
             self._status = LoopStatus.MAX_ITERATIONS
             self._log_event("stop", "loop", {"reason": "max_iterations", "iteration": self._iteration})
 
@@ -235,7 +247,7 @@ class LoopEngine:
     def resume(self, checkpoint_key: str) -> Optional[Any]:
         """从检查点恢复执行。"""
         state = self._checkpoints.load(checkpoint_key)
-        if state:
+        if state is not None:
             self._status = LoopStatus.RUNNING
             self._log_event("start", "resume", {"checkpoint": checkpoint_key})
         return state

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
@@ -22,7 +23,7 @@ class PartitionedContext:
 
     def to_api_messages(self) -> List[Dict[str, Any]]:
         """合并为完整的 API 消息列表（volatile 区不发给 API）。"""
-        return self.immutable + self.append_only
+        return deepcopy(self.immutable + self.append_only)
 
 
 class ContextPartitioner:
@@ -30,8 +31,8 @@ class ContextPartitioner:
 
     | 区 | 内容 | 缓存行为 |
     |----|------|---------|
-    | 不可变前缀 | system + tools + memory | 整 session 命中缓存 |
-    | 追加日志 | 对话历史（append-only） | 稳定增长，只有尾部 miss |
+    | 不可变前缀 | system + tools + memory | 会话内固定 |
+    | 追加日志 | 对话历史（append-only） | 可单独压缩 |
     | 易失暂存 | 推理过程、临时计划 | 不发给 API |
     """
 
@@ -41,6 +42,7 @@ class ContextPartitioner:
         self._append_only: List[Dict[str, Any]] = []
         self._volatile: List[Dict[str, Any]] = []
         self._immutable_frozen = False
+        self._auto_compress_threshold = 8000
 
     def set_immutable(self, system_prompt: str, tools: List[Dict[str, Any]], memory: str) -> None:
         """设置不可变前缀（系统提示词 + 工具 + 记忆）。
@@ -60,14 +62,15 @@ class ContextPartitioner:
                 f"不可变前缀在 session {self._session_id} 中已冻结，不可修改"
             )
 
-        self._immutable.append({"role": "system", "content": system_prompt})
+        prefix = [{"role": "system", "content": system_prompt}]
 
         if memory:
-            self._immutable.append({"role": "system", "content": f"[Memory]\n{memory}"})
+            prefix.append({"role": "system", "content": f"[Memory]\n{memory}"})
 
         if tools:
-            self._immutable.append({"role": "system", "content": f"[Tools]\n{json.dumps(tools, indent=2)}"})
+            prefix.append({"role": "system", "content": f"[Tools]\n{json.dumps(tools, indent=2, sort_keys=True)}"})
 
+        self._immutable = prefix
         self._immutable_frozen = True
         logger.info(
             "不可变前缀已设置: session=%s, %d 条消息",
@@ -80,29 +83,29 @@ class ContextPartitioner:
 
         CTX-PART-001: append-only 区稳定增长。
         """
-        self._append_only.append(message)
+        self._append_only.append(deepcopy(message))
 
     def set_volatile(self, data: Dict[str, Any]) -> None:
         """设置易失暂存数据（不发给 API）。"""
-        self._volatile = [data]
+        self._volatile = [deepcopy(data)]
 
     def add_volatile_note(self, key: str, value: Any) -> None:
         """添加一条易失暂存笔记。"""
         if not self._volatile:
             self._volatile = [{}]
-        self._volatile[0][key] = value
+        self._volatile[0][key] = deepcopy(value)
 
     def get_partitioned(self) -> PartitionedContext:
         """获取分区后的上下文。"""
         return PartitionedContext(
-            immutable=list(self._immutable),
-            append_only=list(self._append_only),
-            volatile=list(self._volatile),
+            immutable=deepcopy(self._immutable),
+            append_only=deepcopy(self._append_only),
+            volatile=deepcopy(self._volatile),
         )
 
     def build_api_messages(self) -> List[Dict[str, Any]]:
         """构建 API 请求的消息列表（volatile 区排除）。"""
-        return self.get_partitioned().to_api_messages()
+        return deepcopy(self._immutable + self._append_only)
 
     def clear_append_only(self) -> None:
         """清空追加日志（用于 session 压缩）。"""
@@ -126,23 +129,26 @@ class ContextPartitioner:
         """设置自动压缩 token 阈值。"""
         self._auto_compress_threshold = threshold
 
+    @staticmethod
+    def _estimate(messages: List[Dict[str, Any]]) -> int:
+        """Approximate serialized message size using the compressor's 3.5-char heuristic."""
+        return int(sum(len(json.dumps(msg, ensure_ascii=False)) for msg in messages) / 3.5)
+
     def estimated_tokens(self) -> int:
-        """粗略估算当前上下文 token 数。"""
-        return self.total_message_count * 50  # 粗略: 每消息约 50 token
+        """Estimate prompt size without ever including volatile notes."""
+        return self._estimate(self._immutable + self._append_only)
 
     def compress_if_needed(self, compressor=None) -> bool:
-        """如超过阈值则自动压缩。"""
-        if not hasattr(self, '_auto_compress_threshold'):
-            self._auto_compress_threshold = 8000
-        est = self.estimated_tokens()
-        if est <= self._auto_compress_threshold:
+        """Only replace history after a successful size reduction."""
+        if not self._append_only or self.estimated_tokens() <= self._auto_compress_threshold:
             return False
-        if compressor is not None:
-            all_msgs = self._immutable + self._append_only
-            compressed = compressor.compress(all_msgs)
-            # 重新分区
-            self._immutable = [m for m in compressed if m.get('role') == 'system']
-            self._append_only = [m for m in compressed if m.get('role') != 'system']
-            return True
-        return False
+        if compressor is None:
+            from .conversation_compressor import ConversationCompressor
+            budget = max(0, self._auto_compress_threshold - self._estimate(self._immutable))
+            compressor = ConversationCompressor(max_history_tokens=budget)
+        compressed = compressor.compress(deepcopy(self._append_only))
+        if not compressed or self._estimate(compressed) >= self._estimate(self._append_only):
+            return False
+        self._append_only = deepcopy(compressed)
+        return True
 

@@ -65,6 +65,8 @@ class TestMemoryRouter:
         router = MemoryRouter(store)
         result = router.route("working", "pm-agent", {"msg": "test"})
         assert "context_partitioner" in result
+        assert router.working_messages("pm-agent") == [{"msg": "test"}]
+        assert router.working_messages("other") == []
 
     def test_route_episodic(self):
         store = LocalStore(":memory:")
@@ -90,8 +92,10 @@ class TestConsolidator:
         store = LocalStore(":memory:")
         consolidator = Consolidator(store)
         store.log_memory("pm-agent", "summary", {"text": "old"})
-        deleted = consolidator.forget(threshold_days=0)
-        assert deleted >= 0
+        store._conn.execute("UPDATE memory_log SET created_at=0")
+        store.log_memory("pm-agent", "summary", {"text": "recent"})
+        assert consolidator.forget(threshold_days=1) == 1
+        assert [row["content"] for row in store.query_memory()] == [{"text": "recent"}]
 
     def test_merge_returns_false_for_single(self):
         store = LocalStore(":memory:")

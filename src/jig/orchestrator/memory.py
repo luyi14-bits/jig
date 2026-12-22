@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import logging
 import sqlite3
@@ -130,13 +131,18 @@ class MemoryRouter:
     """分层记忆路由。
 
     working    → ContextPartitioner.immutable（现有，不变）
-    summary    → ConversationCompressor（Flash 摘要升级）
+    summary    → caller-provided summaries in SQLite
     episodic   → SQLite memory_log（新增）
-    semantic   → EmbeddingIndex（增强，加对话索引）
+    semantic   → SQLite, without automatic vector indexing
     """
 
     def __init__(self, store: LocalStore) -> None:
         self._store = store
+        self._working = {}
+
+    def working_messages(self, agent: str) -> list[dict]:
+        partition = self._working.get(agent)
+        return partition.build_api_messages() if partition else []
 
     def route(self, mem_type: str, agent: str, content: Dict[str, Any]) -> str:
         """路由一条记忆到对应层。
@@ -150,8 +156,11 @@ class MemoryRouter:
             存储位置描述（用于日志）
         """
         if mem_type == "working":
-            # 已由 ContextPartitioner 处理，不需额外存储
-            return "context_partitioner.immutable"
+            from ..adapters.context import ContextPartitioner
+            if agent not in self._working:
+                self._working[agent] = ContextPartitioner(session_id=agent)
+            self._working[agent].append_message(content)
+            return "context_partitioner.append_only"
 
         if mem_type == "summary":
             self._store.log_memory(agent, "summary", content)
@@ -162,9 +171,8 @@ class MemoryRouter:
             return f"sqlite.memory_log (episodic)"
 
         if mem_type == "semantic":
-            # EmbeddingIndex 由外部调用 add_conversation
             self._store.log_memory(agent, "semantic", content)
-            return f"sqlite.memory_log (semantic) + EmbeddingIndex"
+            return "sqlite.memory_log (semantic)"
 
         raise ValueError(f"Unknown memory type: {mem_type}")
 
@@ -189,6 +197,8 @@ class Consolidator:
         Returns:
             删除条数
         """
+        if threshold_days < 0:
+            raise ValueError("threshold_days must be non-negative")
         cutoff = time.time() - threshold_days * 86400
         if agent:
             deleted = self._store._conn.execute(
@@ -233,14 +243,44 @@ class Consolidator:
         # 合并为一条综合摘要
         merged = " | ".join([s for _, s in relevant])
         new_content = {"summary": f"[合并] {topic}: {merged}", "merged_from": [r[0] for r in relevant]}
-        self._store.log_memory(agent, "summary", new_content)
-
-        # 删除原条目
         ids = [r[0] for r in relevant]
         placeholders = ",".join("?" * len(ids))
-        self._store._conn.execute(
-            f"DELETE FROM memory_log WHERE id IN ({placeholders})", ids
-        )
-        self._store._conn.commit()
+        with self._store._conn as conn:
+            removed = conn.execute(
+                f"DELETE FROM memory_log WHERE id IN ({placeholders})", ids
+            ).rowcount
+            if removed != len(ids):
+                raise RuntimeError("Memory entries changed during consolidation")
+            conn.execute(
+                "INSERT INTO memory_log (agent, type, content_json, created_at) VALUES (?, ?, ?, ?)",
+                (agent, "summary", json.dumps(new_content), time.time()),
+            )
         logger.info("Merge: 合并了 %d 条 '%s' 摘要为 1 条", len(relevant), topic)
         return True
+
+class MemoryManager:
+    """Persist the last execution summary and retrieve recent agent events locally.
+
+    Calls use short-lived connections, so a runner can move between worker threads.
+    Memory is never injected into a different request automatically.
+    """
+
+    def __init__(self, db_path: str = ".jig_memory.db"):
+        self.db_path = str(Path(db_path).resolve())
+
+    def record_step(self, session_id: str, agent: str, node: str, summary: str) -> None:
+        event = {"session_id": session_id, "agent": agent, "node": node,
+                 "content": summary[:500], "type": "execution_log", "timestamp": time.time()}
+        with closing(LocalStore(self.db_path)) as store:
+            store.save_session(session_id, event)
+            MemoryRouter(store).route("episodic", agent, event)
+
+    def session(self, session_id: str) -> dict | None:
+        with closing(LocalStore(self.db_path)) as store:
+            return store.get_session(session_id)
+
+    def recent(self, agent: str, limit: int = 20) -> list[dict]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with closing(LocalStore(self.db_path)) as store:
+            return store.query_memory(agent=agent, mem_type="episodic", limit=limit)

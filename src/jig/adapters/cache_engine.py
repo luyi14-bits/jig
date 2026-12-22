@@ -9,10 +9,11 @@ Task 5:
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from threading import Lock
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -43,14 +44,13 @@ class CacheDiagnostic:
 class CacheEngine:
     """缓存前缀引擎。
 
-    负责组装和管理 DeepSeek 缓存前缀，确保 session 内字节级不变性。
+    Tracks prefix changes separately from observed local response-cache hits.
     """
 
     PREFIX_ORDER = ["base_prompt", "output_style", "language", "memory", "skill_index"]
 
     def __init__(self) -> None:
-        self._current_snapshot: Optional[PrefixSnapshot] = None
-        self._previous_snapshot: Optional[PrefixSnapshot] = None
+        self._lock = Lock()
         self._diagnostic = CacheDiagnostic()
 
     def assemble_prefix(
@@ -93,17 +93,11 @@ class CacheEngine:
             assembled=assembled,
         )
 
-        # 检测前缀变更
-        self._detect_change(snapshot)
-
-        # 更新诊断
-        self._diagnostic.prefix_snapshot = snapshot
-        self._diagnostic.total_requests += 1
-
-        self._previous_snapshot = self._current_snapshot
-        self._current_snapshot = snapshot
-
-        return snapshot
+        with self._lock:
+            self._detect_change(snapshot)
+            self._diagnostic.prefix_snapshot = snapshot
+            self._diagnostic.total_requests += 1
+        return deepcopy(snapshot)
 
     def create_memory_update_block(self, update_content: str) -> str:
         """创建 <memory-update> XML 块。
@@ -113,17 +107,20 @@ class CacheEngine:
         return f"<memory-update>\n{update_content}\n</memory-update>"
 
     def record_cache_hit(self) -> None:
-        """记录一次缓存命中。"""
-        self._diagnostic.cached_requests += 1
+        """Record an actual local response-cache hit, never an inferred prefix hit."""
+        with self._lock:
+            if self._diagnostic.cached_requests >= self._diagnostic.total_requests:
+                raise ValueError("Cache hits cannot exceed requests")
+            self._diagnostic.cached_requests += 1
 
     @property
     def diagnostic(self) -> CacheDiagnostic:
         """获取当前诊断数据。"""
-        if self._diagnostic.total_requests > 0:
-            self._diagnostic.session_hit_rate = (
-                self._diagnostic.cached_requests / self._diagnostic.total_requests
-            )
-        return self._diagnostic
+        with self._lock:
+            snapshot = deepcopy(self._diagnostic)
+        if snapshot.total_requests:
+            snapshot.session_hit_rate = snapshot.cached_requests / snapshot.total_requests
+        return snapshot
 
     def _join_segments(self, segments: Dict[str, str]) -> str:
         """按固定顺序拼接各段。
@@ -143,11 +140,14 @@ class CacheEngine:
 
     def _detect_change(self, new_snapshot: PrefixSnapshot) -> None:
         """检测前缀是否发生变化。"""
-        if self._previous_snapshot is None:
-            self._diagnostic.prefix_changed = False
+        previous = self._diagnostic.prefix_snapshot
+        self._diagnostic.change_reasons.clear()
+        self._diagnostic.previous_prefix_hash = None
+        self._diagnostic.prefix_changed = False
+        if previous is None:
             return
 
-        old_hash = self._previous_snapshot.hash
+        old_hash = previous.hash
         new_hash = new_snapshot.hash
 
         if old_hash != new_hash:
@@ -156,7 +156,7 @@ class CacheEngine:
 
             # 定位变化段
             for key in self.PREFIX_ORDER:
-                old_val = self._previous_snapshot.segments.get(key, "")
+                old_val = previous.segments.get(key, "")
                 new_val = new_snapshot.segments.get(key, "")
                 if old_val != new_val:
                     self._diagnostic.change_reasons.append(
@@ -169,30 +169,27 @@ class CacheEngine:
                 new_hash[:12],
                 "; ".join(self._diagnostic.change_reasons),
             )
-        else:
-            self._diagnostic.prefix_changed = False
-            self._diagnostic.change_reasons.clear()
 
     def mark_cache_breakpoint(self, segment_key: str = "") -> str:
-        """插入缓存断点标记（DeepSeek/Anthropic 风格）。"""
+        """Render a local annotation. This does not configure a provider cache."""
         if segment_key:
             return f"<!-- cache_breakpoint: {segment_key} -->"
         return "<!-- cache_control: ephemeral -->"
 
-    def keepalive(self) -> None:
-        """定时 ping 防缓存过期。"""
-        logger.debug("Cache keepalive ping")
+    def keepalive(self, ping: Optional[Callable[[], Any]] = None) -> Any:
+        """Invoke a caller-provided keepalive operation and preserve its response."""
+        if ping is None:
+            raise RuntimeError("Cache keepalive is not configured")
+        return ping()
 
     @property
     def stats(self) -> 'CacheStats':
         """当前缓存统计。"""
         diag = self.diagnostic
-        saved = diag.cached_requests * 0.02
         return CacheStats(
             hit_rate=diag.session_hit_rate,
             total_requests=diag.total_requests,
             cached_requests=diag.cached_requests,
-            estimated_savings_usd=round(saved, 4),
         )
 
 
@@ -202,5 +199,5 @@ class CacheStats:
     hit_rate: float = 0.0
     total_requests: int = 0
     cached_requests: int = 0
-    estimated_savings_usd: float = 0.0
+    estimated_savings_usd: Optional[float] = None
 

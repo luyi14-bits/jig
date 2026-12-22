@@ -81,12 +81,13 @@ def test_run_uses_sdk_once_and_returns_exit_status(tmp_path, monkeypatch, capsys
     calls = []
 
     class FakeJig:
-        def __init__(self, skills_dir):
+        def __init__(self, skills_dir, **kwargs):
             assert Path(skills_dir) == tmp_path.resolve()
 
-        def run(self, prompt):
+        def run_result(self, prompt):
+            from jig.orchestrator.dispatcher import DispatchResult
             calls.append(prompt)
-            return response
+            return DispatchResult("failed" if status else "mock", response)
 
     monkeypatch.setattr(cli, "Jig", FakeJig)
     assert cli.main(["-s", str(tmp_path), "--run", "测试"]) == status
@@ -98,7 +99,7 @@ def test_provider_exception_never_prints_raw_error(monkeypatch, capsys):
     def fail(self, prompt):
         raise RuntimeError("private endpoint with credentials")
 
-    monkeypatch.setattr(cli.Jig, "run", fail)
+    monkeypatch.setattr(cli.Jig, "run_result", fail)
     assert cli.main(["--run", "hello"]) == 1
     output = capsys.readouterr()
     assert "执行失败" in output.err and "credentials" not in output.err + output.out

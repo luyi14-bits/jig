@@ -73,13 +73,18 @@ class SkillParser:
         body = content[match.end():].strip()
         try:
             data: Dict[str, Any] = yaml.safe_load(raw_yaml)
-        except yaml.YAMLError as e:
-            raise SkillParseError(f"YAML 解析错误: {e}") from e
+        except yaml.YAMLError:
+            raise SkillParseError(f"YAML 解析错误: {source}") from None
 
         if not isinstance(data, dict):
             raise SkillParseError(f"frontmatter 必须是字典结构，得到 {type(data).__name__}: {source}")
 
-        return cls._validate_and_build(data, source, body)
+        try:
+            return cls._validate_and_build(data, source, body)
+        except SkillParseError:
+            raise
+        except (TypeError, ValueError):
+            raise SkillParseError(f"无效的 Skill 字段或 SOP 定义: {source}") from None
 
     @classmethod
     def _validate_and_build(cls, data: Dict[str, Any], source: str, body: str = "") -> SkillDef:
@@ -92,35 +97,35 @@ class SkillParser:
             )
 
         # 验证 name 格式
-        name = str(data["name"])
-        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$", name):
+        name = data["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name):
             raise SkillParseError(
                 f"name 字段格式无效（须以字母/数字开头，仅含字母/数字/.-_）: {name}"
             )
 
         # 解析工具声明
         tools_raw = data.get("tools", [])
-        if isinstance(tools_raw, list):
-            tools = cls._parse_tools(tools_raw)
-        else:
-            tools = []
+        if not isinstance(tools_raw, list):
+            raise SkillParseError(f"tools 须为列表: {source}")
+        tools = cls._parse_tools(tools_raw)
 
         # 解析 SOP 树形定义
         sop_raw = data.get("sop")
-        sop_node = cls._parse_sop_node(sop_raw) if sop_raw else None
+        sop_node = SOPNode.model_validate(sop_raw) if sop_raw is not None else None
 
         # 构建 SkillDef
         return SkillDef(
             name=name,
             description=str(data.get("description", "")),
             tools=tools,
-            model=str(data.get("model", "flash")),
-            model_name=str(data["model_name"]) if "model_name" in data else None,
-            sub_skills=list(data.get("sub_skills", [])),
-            tags=list(data.get("tags", [])),
-            metadata=dict(data.get("metadata", {})),
+            **({"model": data["model"]} if "model" in data else {}),
+            model_name=data.get("model_name"),
+            sub_skills=data.get("sub_skills", []),
+            sop_definition=sop_node,
+            tags=data.get("tags", []),
+            metadata=data.get("metadata", {}),
             body=body,
-            agent_name=str(data["agent_name"]) if "agent_name" in data else None,
+            agent_name=data.get("agent_name"),
         )
 
     @classmethod
@@ -131,33 +136,13 @@ class SkillParser:
             if isinstance(item, str):
                 tools.append(ToolDecl(name=item, tool_type=ToolType.API))
             elif isinstance(item, dict):
-                name = str(item.get("name", ""))
-                tool_type_str = str(item.get("type", "api"))
-                try:
-                    tool_type = ToolType(tool_type_str)
-                except ValueError:
-                    tool_type = ToolType.API
                 tools.append(ToolDecl(
-                    name=name,
-                    tool_type=tool_type,
+                    name=item.get("name", ""),
+                    tool_type=ToolType(item.get("type", "api")),
                     endpoint=str(item["endpoint"]) if "endpoint" in item else None,
                     description=str(item.get("description", "")),
                     parameters=dict(item.get("parameters", {})),
                 ))
+            else:
+                raise SkillParseError("工具声明需使用名称或字段对象")
         return tools
-
-    @classmethod
-    def _parse_sop_node(cls, data: Dict[str, Any]) -> SOPNode:
-        """递归解析 SOP 树节点。"""
-        sub_steps_raw = data.get("sub_steps", [])
-        sub_steps = [cls._parse_sop_node(s) for s in sub_steps_raw] if sub_steps_raw else []
-
-        return SOPNode(
-            name=str(data.get("name", "")),
-            description=str(data.get("description", "")),
-            skill_ref=str(data["skill_ref"]) if "skill_ref" in data else None,
-            mode=str(data.get("mode", "sequential")),
-            sub_steps=sub_steps,
-            max_retries=int(data.get("max_retries", 3)),
-            timeout_seconds=int(data["timeout_seconds"]) if "timeout_seconds" in data else None,
-        )

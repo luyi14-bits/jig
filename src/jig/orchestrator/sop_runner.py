@@ -1,7 +1,7 @@
-"""SOPRunner — 带 Checkpoint/Retry/Escalate 的 SOP 管道执行器。
+"""顺序执行计划，校验交接结果并保存检查点。
 
-核心闭环: execute → validate → checkpoint → (fail → retry → escalate) → next
-每个 Agent 真实调用 LLM，失败从 checkpoint 恢复，不重跑已完成节点。
+配置模型时由角色运行时统一重试。离线演示明确标记为 mock。
+失败后可从检查点恢复，声明审批的节点会等待人工决定。
 """
 
 from __future__ import annotations
@@ -23,10 +23,13 @@ from ..adapters.streaming import StreamEvent
 from .checkpoint_store import SQLiteCheckpointStore
 from ..core.skill_def import HandoverPackage, SOPNode
 from ..core.agent_factory import AgentFactory, AgentExecutionError
-from ..adapters.model_provider import BaseModelProvider, DeepSeekProvider
+from ..adapters.model_provider import BaseModelProvider, DeepSeekProvider, OpenAIProvider
 from ..core.skill_registry import SkillRegistry
-from .circuit_breaker import CircuitBreaker
-from .memory import LocalStore
+from .circuit_breaker import CircuitBreaker, DriftDetector
+from .memory import MemoryManager
+from ..adapters.model_gateway import ModelGateway
+from ..core.agent_runtime import AgentRuntime
+from ..core.config_manager import ConfigManager
 from ..adapters.cost_aware_router import CostAwareRouter, TokenBudget
 from ..adapters.mcp_client import ToolGuard
 from ..settings import settings
@@ -49,7 +52,7 @@ class SOPCheckpoint:
 
 
 class SOPRunner:
-    """SOP 管道执行器 — 带 Checkpoint/Retry/Escalate。
+    """SOP 管道执行器，支持检查点、重试和显式审批。
     
     用法:
         runner = SOPRunner(provider=model_provider)
@@ -59,13 +62,19 @@ class SOPRunner:
     def __init__(self, provider: Optional[BaseModelProvider] = None,
                  max_retries: int = 3, checkpoint_dir: str = "", *,
                  registry: Optional[SkillRegistry] = None, agent_factory=AgentFactory,
-                 skill_dir: str | None = None, default_model: str | None = None):
+                 skill_dir: str | None = None, default_model: str | None = None,
+                 config: ConfigManager | None = None, gateway: ModelGateway | None = None,
+                 breaker: CircuitBreaker | None = None, memory: MemoryManager | None = None,
+                 validators=None):
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
         self._settings = settings
-        self._provider = provider
-        if self._provider is None and settings.api_key_configured:
-            self._provider = DeepSeekProvider(api_key=settings.deepseek_api_key)
+        if gateway is not None and provider is not None:
+            raise ValueError("Pass either a gateway or a provider")
+        self._gateway = gateway if gateway is not None else ModelGateway(provider)
+        self._provider = self._gateway.backend
+        self._config = config
+        self._drift = DriftDetector()
         self._default_model = default_model
         self._max_retries = max_retries
         self._checkpoint_dir = Path(checkpoint_dir or ".sop_checkpoints").resolve()
@@ -74,12 +83,12 @@ class SOPRunner:
         self._db_path = (Path(".sop_checkpoints.db").resolve()
                          if self._checkpoint_dir == Path(".sop_checkpoints").resolve()
                          else self._checkpoint_dir / "checkpoints.db")
-        self._breaker = CircuitBreaker(failure_threshold=10, recovery_timeout=5)
-        self._memory_path = str(Path(".jig_memory.db").resolve())
+        self._breaker = breaker or CircuitBreaker(failure_threshold=10, recovery_timeout=5)
+        self.memory = memory or MemoryManager()
         self._cost_router = CostAwareRouter(
             budget=TokenBudget(session_budget=100_000, monthly_budget=10_000_000),
         )
-        self._quality_validator = QualityValidator()
+        self._quality_validator = QualityValidator(validators)
         self._agent_factory = agent_factory
         if registry is None:
             registry = SkillRegistry()
@@ -141,16 +150,22 @@ class SOPRunner:
     @staticmethod
     def _ordered_nodes(node: SOPNode):
         # A group gate has its own index, separate from any gated first child.
+        if node.mode != "sequential":
+            raise ValueError(f"SOPRunner requires sequential nodes, got {node.mode!r}")
         if node.sub_steps:
             if node.requires_approval:
                 yield node
             for child in node.sub_steps:
                 yield from SOPRunner._ordered_nodes(child)
-        elif node.skill_ref or node.requires_approval:
+        elif node.skill_ref:
             yield node
+        else:
+            raise ValueError(f"SOP node {node.name!r} has no skill or children")
 
     def _steps(self, sop: SOPNode, context: Dict[str, Any], sid: str, cp: SOPCheckpoint | None):
         steps = list(self._ordered_nodes(sop))
+        if len({step.name for step in steps}) != len(steps):
+            raise ValueError("SOP step names must be unique")
         plan = sop.model_dump_json()
         start = cp.current_node_idx if cp else 0
         completed = list(cp.completed_nodes) if cp else []
@@ -212,24 +227,23 @@ class SOPRunner:
                 yield terminal("ESCALATED", f"管道在节点 {node.name} 失败", failed_at=node.name)
                 return
 
+            verdict = self._drift.check_handover(result.model_dump())
+            passed, _, _ = self._quality_validator.validate(
+                result.summary, {"node": node.name, "session": sid}
+            )
+            if not passed or (not result.artifacts.get("mock") and not verdict["passed"]):
+                checkpoint(idx)
+                yield terminal("VALIDATION_FAILED", f"节点 {node.name} 未通过交接校验", failed_at=node.name)
+                return
             previous = result
             completed.append(node.name)
             context[f"_node_output_{node.name}"] = result.summary
             context["_prev_summary"] = result.summary
             if result.artifacts.get("mock"):
                 context["_mock"] = True
-            passed, score, _ = self._quality_validator.validate(
-                result.summary, {"node": node.name, "session": sid}
-            )
-            if not passed:
-                logger.warning("节点 %s 质量评分 %.2f", node.name, score)
             checkpoint(idx + 1)
             try:
-                with closing(LocalStore(db_path=self._memory_path)) as memory:
-                    memory.save_session(sid, {
-                        "agent": node.name, "content": result.summary[:500],
-                        "type": "execution_log", "timestamp": time.time(),
-                    })
+                self.memory.record_step(sid, result.source_agent, node.name, result.summary)
             except Exception:
                 logger.warning("Execution log unavailable for session %s", sid)
             yield StreamEvent("node_done", {"node": node.name, "idx": idx, "total": len(steps),
@@ -248,22 +262,29 @@ class SOPRunner:
         if not skill_def:
             logger.error("Skill 未找到: %s", node.skill_ref)
             return None
-        agent = self._agent_factory.create_agent(skill_def)
+        kwargs = {"config": self._config} if self._config is not None else {}
+        agent = self._agent_factory.create_agent(skill_def, **kwargs)
         if prev_handover:
             agent.receive_handover(prev_handover)
         task = self._build_task(node, context, prev_handover)
         retries = max(0, min(self._max_retries, node.max_retries))
-        for attempt in range(retries + 1):
+        runtime = getattr(agent, "runtime", None) or AgentRuntime(name=agent.skill_name)
+
+        def execute(state):
             try:
-                return self._call_agent(agent, task, int(attempt > 0))
-            except AgentExecutionError as exc:
-                logger.warning("节点 %s 被阻止: %s", node.name, exc)
-                return None
+                return self._call_agent(agent, task, int(state.get("model") == "pro"))
+            except AgentExecutionError:
+                raise
             except Exception as exc:
-                # Never copy a provider error or credential into the next prompt.
-                logger.warning("节点 %s 调用失败 (%d/%d): %s", node.name, attempt + 1,
-                               retries + 1, type(exc).__name__)
-        return None
+                # Runtime lessons and checkpoints must never capture raw provider messages.
+                raise RuntimeError(type(exc).__name__) from None
+
+        outcome = runtime.run(execute, {"session_id": session_id, "node_index": node_idx},
+                              max_retries=retries, terminal_errors=(AgentExecutionError,))
+        if not outcome.success:
+            logger.warning("节点 %s 执行失败，尝试次数 %d", node.name, outcome.retries)
+            return None
+        return outcome.output
 
     def _build_task(self, node: SOPNode, context: Dict,
                     prev_handover: Optional[HandoverPackage]) -> str:
@@ -300,6 +321,9 @@ class SOPRunner:
         allowed_names = {a.split("(")[0] for a in ToolGuard.WHITELIST.get(role, [])}
         for tool in agent_tools:
             tool_name = getattr(tool, 'name', str(tool))
+            permits = getattr(agent.config, "permits_tool", None)
+            if permits is not None and not permits(tool_name):
+                raise AgentExecutionError(f"ToolGuard 拦截: {agent.skill_name} 的本地权限禁止该工具")
             # 黑名单：危险核心词（硬阻断，安全底线）
             name_lower = tool_name.lower()
             if any(d.lower() in name_lower for d in ToolGuard.DENYLIST):
@@ -323,21 +347,23 @@ class SOPRunner:
             )
         if not self._breaker.can_call():
             raise AgentExecutionError("熔断器 OPEN，拒绝调用")
-        forced = self._default_model or ("pro" if escalate_level else "")
+        selected = self._default_model or getattr(agent.config, "model_override", None)
+        forced = selected or ("pro" if escalate_level else "")
         grade = self._cost_router.route(task, forced_model=forced)
         if not grade:
             raise AgentExecutionError("Token 预算超限，拒绝调用")
         model_name = self._settings.pro_model if grade == "pro" else self._settings.flash_model
-        if self._default_model and self._default_model not in {"flash", "pro"}:
-            model_name = self._default_model
-        elif not self._default_model and not isinstance(self._provider, DeepSeekProvider):
+        if selected and selected not in {"flash", "pro"}:
+            model_name = selected
+        elif isinstance(self._provider, OpenAIProvider):
+            # Built-in Pro/Flash tiers are DeepSeek presets, never OpenAI model IDs.
+            model_name = self._provider.model_name
+        elif not selected and not isinstance(self._provider, DeepSeekProvider):
             model_name = getattr(self._provider, "model_name", None) or model_name
-        messages = [
-            {"role": "system", "content": agent.config.role_preset},
-            {"role": "user", "content": task},
-        ]
+        temperature = self._settings.pro_temperature if grade == "pro" else self._settings.flash_temperature
         try:
-            response = self._provider.chat(messages, temperature=0.3, model=model_name)
+            response = self._gateway.chat(agent.skill_name, agent.config.role_preset, task,
+                                          temperature=temperature, model=model_name)
             if response is None:
                 raise ValueError("Empty model response")
         except Exception:

@@ -1,256 +1,225 @@
-import React, { useState, useEffect, useCallback } from "react";
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-interface Agent { name: string; description: string; model: string; status: string; }
-interface MCP { name: string; url: string; }
-
-const AGENT_ICONS: Record<string, string> = {
-  dispatcher: "\uD83D\uDD00", pm: "\uD83D\uDCCB", spec: "\uD83D\uDCD0", coding: "\uD83D\uDCBB",
-  "code-review": "\uD83D\uDD0D", tdd: "\uD83E\uDDEA", acceptance: "\u2705", security: "\uD83D\uDD12",
-  devops: "\uD83D\uDE80", secretary: "\uD83D\uDCC1", trinity: "\uD83C\uDF93", loop: "\uD83D\uDD04",
-};
-
-const FALLBACK_AGENTS: Agent[] = [
-  { name: "Dispatcher", description: "群聊入口", model: "pro", status: "就绪" },
-  { name: "PM", description: "产品经理", model: "pro", status: "就绪" },
-  { name: "Spec-Pipeline", description: "管线工程师", model: "pro", status: "就绪" },
-  { name: "Coding", description: "编码实现", model: "flash", status: "就绪" },
-  { name: "Code-Review", description: "代码审查", model: "pro", status: "就绪" },
-  { name: "TDD", description: "测试", model: "flash", status: "就绪" },
-  { name: "Acceptance", description: "验收", model: "flash", status: "就绪" },
-  { name: "Security", description: "安全审计", model: "pro", status: "就绪" },
-  { name: "DevOps", description: "构建发布", model: "flash", status: "就绪" },
-  { name: "Secretary", description: "留痕看板", model: "flash", status: "就绪" },
-  { name: "LOOP SOP", description: "总调度", model: "pro", status: "监控" },
-];
-
-function getAgentIcon(name: string): string {
-  const lower = name.toLowerCase();
-  for (const [key, icon] of Object.entries(AGENT_ICONS)) if (lower.includes(key)) return icon;
-  return "\uD83E\uDD16";
+interface Agent { name: string; display_name: string; description: string; model: string }
+interface Address { name: string; origin: string }
+type Mode = "offline" | "session" | "saved";
+interface Preferences { has_saved_key: boolean; mcp_servers: Address[] }
+interface Desktop extends Preferences { key_mode: Mode; agents: Agent[] }
+interface RunResult {
+  status: "completed" | "failed" | "pending" | "mock";
+  summary: string; session_id: string; completed_steps: string[];
 }
 
-const SettingsPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
-  const [tab, setTab] = useState<"api" | "mcp" | "skills">("api");
-  const [apiKey, setApiKey] = useState("");
-  const [mcpName, setMcpName] = useState("");
-  const [mcpUrl, setMcpUrl] = useState("");
-  const [mcps, setMcps] = useState<MCP[]>([]);
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [savedMsg, setSavedMsg] = useState("");
+const modes = { offline: "离线演示", session: "本次密钥", saved: "旧配置密钥" };
+const outcomes = { completed: "已完成", failed: "执行失败", pending: "待审批", mock: "离线演示" };
+const inputStyle: React.CSSProperties = {
+  width: "100%", padding: "10px 14px", margin: "8px 0",
+  background: "#3c3c3c", border: "1px solid #666", color: "#eee", borderRadius: 6,
+};
+const buttonStyle: React.CSSProperties = {
+  padding: "8px 14px", background: "#0078d4", color: "#fff", margin: "6px 8px 6px 0",
+  border: "none", borderRadius: 6, cursor: "pointer", fontSize: 13,
+};
 
-  useEffect(() => {
-    (async () => {
-      const raw = await invoke("getConfig");
-      try {
-        const c = JSON.parse(raw as string);
-        if (c.deepseek_api_key) setApiKey(c.deepseek_api_key);
-        if (c.mcp_servers) setMcps(c.mcp_servers);
-      } catch {}
-      const skillsRaw = await invoke("listSkills", { skillDir: "skills" });
-      try { const s = JSON.parse(skillsRaw as string); setAgents(s); } catch {}
-    })();
+function AgentList({ agents }: { agents: Agent[] }) {
+  return <div style={styles.agentList}>
+    {agents.map(agent => (
+      <div key={agent.name} style={styles.agentCard}>
+        <div style={styles.agentInfo}>
+          <div title={agent.name} style={styles.agentName}>{agent.display_name || agent.name}</div>
+          <div title={agent.description} style={styles.agentDesc}>{agent.description}</div>
+        </div>
+        <span style={{ ...styles.agentModel, background: agent.model === "pro" ? "#1a3a5c" : "#2d4a2d" }}>
+          {agent.model}
+        </span>
+      </div>
+    ))}
+  </div>;
+}
+
+const App: React.FC = () => {
+  const [desktop, setDesktop] = useState<Desktop | null>(null);
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState<string[]>([]);
+  const [settings, setSettings] = useState(false);
+  const [tab, setTab] = useState<"api" | "mcp" | "skills">("api");
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [status, setStatus] = useState("正在连接本地 Python 引擎…");
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const password = useRef<HTMLInputElement>(null);
+
+  const execute = useCallback(async (label: string, action: () => Promise<string>) => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setStatus(label);
+    try {
+      setStatus(await action());
+    } catch (error) {
+      setStatus("操作失败 · " + String(error));
+    } finally {
+      setBusy(false);
+      pending.current = false;
+    }
   }, []);
 
-  function saveApiKey(val) {
-    const k = typeof val === 'string' ? val : apiKey;
-    if (!k) { setSavedMsg("Key cannot be empty"); return; }
-    invoke("saveApiKey", { value: k }).then(function() {
-      setApiKey(k);
-      setSavedMsg("Saved");
-      setTimeout(function() { setSavedMsg(""); }, 2000);
-    }).catch(function(e) {
-      setSavedMsg("Save failed: " + e);
+  const load = useCallback(() => execute("正在连接本地 Python 引擎…", async () => {
+    const data = await invoke<Desktop>("list_skills");
+    if (!Array.isArray(data.agents) || !(data.key_mode in modes)) {
+      throw new Error("请检查桌面端和 Python 包的版本。");
+    }
+    setDesktop(data);
+    return data.agents.length ? "已加载 " + data.agents.length + " 个技能" : "未找到技能，请检查 JIG_SKILLS_DIR。";
+  }), [execute]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const setMode = (mode: Mode) => execute("正在更新模式…", async () => {
+    const value = mode === "session" ? password.current?.value.trim() : undefined;
+    if (password.current) password.current.value = "";
+    if (mode === "session" && !value) throw new Error("请输入密钥。");
+    const key_mode = await invoke<Mode>("set_key_mode", { mode, value });
+    setDesktop(previous => previous && { ...previous, key_mode });
+    setConfirmClear(false);
+    return "当前模式 · " + modes[key_mode];
+  });
+
+  const clearSavedKey = () => execute("正在清除旧密钥…", async () => {
+    const data = await invoke<Preferences & { key_mode: Mode }>("clear_saved_key");
+    setDesktop(previous => previous && { ...previous, ...data });
+    setConfirmClear(false);
+    return "旧配置中的明文密钥已清除。";
+  });
+
+  const editAddress = (remove?: string) => execute("正在更新本地地址簿…", async () => {
+    const data = remove
+      ? await invoke<Preferences>("remove_mcp_server", { name: remove })
+      : await invoke<Preferences>("add_mcp_server", { name, url });
+    setDesktop(previous => previous && { ...previous, ...data });
+    if (!remove) { setName(""); setUrl(""); }
+    return remove ? "地址已移除。" : "地址已保存到本地，尚未连接。";
+  });
+
+  const send = () => {
+    if (!desktop?.agents.length || !input.trim()) return;
+    const prompt = input;
+    void execute("正在运行…", async () => {
+      setInput("");
+      setMessages(previous => [...previous, "> " + prompt]);
+      try {
+        const result = await invoke<RunResult>("run_pipeline", { prompt });
+        if (!(result.status in outcomes) || !result.summary) throw new Error("引擎响应不完整。");
+        const outcome = outcomes[result.status];
+        setMessages(previous => [...previous, "[" + outcome + "] " + result.summary]);
+        return [outcome, result.completed_steps.join(" → "), result.session_id].filter(Boolean).join(" · ");
+      } catch (error) {
+        setMessages(previous => [...previous, "[未取得结果] " + String(error)]);
+        throw error;
+      }
     });
   };
 
-  const addMcp = async () => {
-    if (!mcpName || !mcpUrl) { setSavedMsg("Name and URL required"); return; }
-    try {
-      const raw = await invoke("addMcpServer", { name: mcpName, url: mcpUrl });
-      try { setMcps(JSON.parse(raw as string)); } catch {}
-      setMcpName(""); setMcpUrl("");
-      setSavedMsg("MCP Server added");
-      setTimeout(function() { setSavedMsg(""); }, 2000);
-    } catch(e) {
-      setSavedMsg("MCP Error: " + e);
-    }
-  };
-
-  const inputStyle: React.CSSProperties = {
-    width: "100%", padding: "10px 14px", margin: "6px 0",
-    background: "#3c3c3c", border: "1px solid #555", color: "#ccc",
-    borderRadius: 6, fontSize: 13, outline: "none", boxSizing: "border-box",
-  };
-  const btnStyle: React.CSSProperties = {
-    padding: "8px 20px", background: "#0078d4", color: "#fff",
-    border: "none", borderRadius: 6, cursor: "pointer", fontSize: 13, fontWeight: 600, marginRight: 8,
-  };
-
-  return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
-      <div style={{ display: "flex", gap: 0, borderBottom: "1px solid #3c3c3c" }}>
-        {(["api", "mcp", "skills"] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)}
-            style={{ flex: 1, padding: "12px 0", background: tab === t ? "#2d2d2d" : "#1e1e1e",
-              color: tab === t ? "#fff" : "#888", border: "none", cursor: "pointer", fontSize: 13, fontWeight: tab === t ? 600 : 400 }}>
-            {t === "api" ? "API Key" : t === "mcp" ? "MCP Server" : "Skills"}
+  const controlsDisabled = busy || !desktop;
+  return <div style={styles.container}>
+    <header style={styles.titleBar}>
+      <span style={styles.title}>Jig</span>
+      <span style={styles.subtitle}>{settings ? "设置" : "多智能体管道"}</span>
+      <span style={styles.agentsBadge}>{desktop ? modes[desktop.key_mode] : "引擎未连接"}</span>
+      <button disabled={busy} style={buttonStyle} onClick={load}>刷新技能</button>
+      <button disabled={controlsDisabled} style={buttonStyle}
+        onClick={() => { setSettings(!settings); setConfirmClear(false); }}>
+        {settings ? "返回" : "设置"}
+      </button>
+    </header>
+    {settings && desktop ? <>
+      <div style={{ padding: "8px 20px" }}>
+        {(["api", "mcp", "skills"] as const).map(t => (
+          <button key={t} disabled={busy} onClick={() => { setTab(t); setConfirmClear(false); }}
+            style={{ ...buttonStyle, background: tab === t ? "#0078d4" : "#404040" }}>
+            {t === "api" ? "DeepSeek 密钥" : t === "mcp" ? "MCP 地址簿" : "技能"}
           </button>
         ))}
       </div>
-
-      <div style={{ flex: 1, padding: 20, overflow: "auto" }}>
-        {tab === "api" && (
-          <div>
-            <div style={{ marginBottom: 6, fontSize: 12, color: "#888" }}>DeepSeek API Key</div>
-            <input style={inputStyle} type="password" placeholder="sk-..." value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)} />
-            <button style={btnStyle} onClick={() => saveApiKey()}>{savedMsg || "Save"}</button>
-            {apiKey && <button style={{ ...btnStyle, background: "#555" }} onClick={() => { setApiKey(""); saveApiKey(""); }}>Clear</button>}
-            {savedMsg && <span style={{ marginLeft: 10, fontSize: 12, color: savedMsg.includes("Error") || savedMsg.includes("failed") ? "#ff6b6b" : "#4caf50" }}>{savedMsg}</span>}
-          </div>
-        )}
-        {tab === "mcp" && (
-          <div>
-            <div style={{ marginBottom: 6, fontSize: 12, color: "#888" }}>{mcps.length} MCP Server(s)</div>
-            {mcps.map((m, i) => (
-              <div key={i} style={{ padding: "8px 12px", background: "#2a2a2a", borderRadius: 6, marginBottom: 6, fontSize: 13 }}>
-                <span style={{ color: "#4fc1ff" }}>{m.name}</span>
-                <span style={{ color: "#888", marginLeft: 12 }}>{m.url}</span>
-              </div>
-            ))}
-            <div style={{ fontSize: 12, color: "#888", marginTop: 16 }}>Add MCP Server</div>
-            <input style={inputStyle} placeholder="Name (e.g. web-search)" value={mcpName} onChange={(e) => setMcpName(e.target.value)} />
-            <input style={inputStyle} placeholder="URL or command" value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} />
-            <button style={btnStyle} onClick={addMcp}>Add</button>
-          </div>
-        )}
-        {tab === "skills" && (
-          <div>
-            <div style={{ marginBottom: 6, fontSize: 12, color: "#888" }}>{agents.length} Skills Loaded</div>
-            {agents.map((a, i) => (
-              <div key={i} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", background: "#2a2a2a", borderRadius: 6, marginBottom: 6 }}>
-                <span style={{ fontSize: 16 }}>{getAgentIcon(a.name)}</span>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 13, color: "#4fc1ff" }}>{a.name}</div>
-                  <div style={{ fontSize: 11, color: "#888" }}>{a.description || a.model}</div>
-                </div>
-                <span style={{ fontSize: 10, padding: "2px 8px", borderRadius: 8, background: a.model === "pro" ? "#1a3a5c" : "#2d4a2d", color: "#ccc" }}>
-                  {a.model === "pro" ? "Pro" : "Flash"}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-const App: React.FC = () => {
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [input, setInput] = useState("");
-  const [messages, setMessages] = useState<string[]>(["Dispatcher ready."]);
-  const [showSettings, setShowSettings] = useState(false);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const raw = await invoke("listSkills", { skillDir: "skills" });
-        const parsed = JSON.parse(raw as string);
-        if (parsed.length > 0) { setAgents(parsed.map((a: any) => ({ ...a, description: "", status: "ready" }))); return; }
-      } catch {}
-      setAgents(FALLBACK_AGENTS);
-    })();
-  }, []);
-
-  const handleSend = useCallback(async () => {
-    if (!input.trim()) return;
-    const msg = input; setInput("");
-    setMessages((p) => [...p, `> ${msg}`]);
-    try {
-        const result = await invoke("runPipeline", { prompt: msg, skillDir: "skills" });
-        setMessages((p) => [...p, `${result}`]);
-    } catch (e: any) { setMessages((p) => [...p, `[Error] ${e}`]); }
-  }, [input]);
-
-  if (showSettings) {
-    return (
-      <div style={styles.container}>
-        <div style={styles.titleBar}>
-          <span style={styles.title}>Settings</span>
-          <span style={styles.agentsBadge}><button onClick={() => setShowSettings(false)} style={{ background: "none", border: "none", color: "#ccc", cursor: "pointer", fontSize: 12 }}>Back</button></span>
-        </div>
-        <SettingsPanel onClose={() => setShowSettings(false)} />
-      </div>
-    );
-  }
-
-  return (
-    <div style={styles.container}>
-      <div style={styles.titleBar}>
-        <span style={styles.title}>AgentHarness</span>
-        <span style={styles.subtitle}>Multi-Agent Chat</span>
-        <span style={styles.agentsBadge}>{agents.length} Agents</span>
-        <button onClick={() => setShowSettings(true)} style={{ background: "none", border: "none", color: "#888", cursor: "pointer", fontSize: 18, padding: "0 4px" }}>⚙</button>
-      </div>
-      <div style={styles.main}>
-        <div style={styles.sidebar}>
-          <div style={styles.sidebarHeader}>Agent Team</div>
-          <div style={styles.agentList}>
-            {agents.map((a) => (
-              <div key={a.name} style={styles.agentCard}>
-                <span style={styles.agentIcon}>{getAgentIcon(a.name)}</span>
-                <div style={styles.agentInfo}>
-                  <div style={styles.agentName}>{a.name}</div>
-                  <div style={styles.agentDesc}>{a.description}</div>
-                </div>
-                <span style={{ ...styles.agentModel, background: a.model === "pro" ? "#1a3a5c" : "#2d4a2d" }}>{a.model === "pro" ? "Pro" : "Flash"}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div style={styles.center}>
-          <div style={styles.chatArea}>
-            {messages.map((msg, i) => (<div key={i} style={styles.message}>{msg}</div>))}
-          </div>
-          <div style={styles.bottom}>
-            <div style={styles.terminal}><span style={{ color: "#888", fontSize: 12 }}>$ terminal ready</span></div>
-            <div style={styles.inputBar}>
-              <input style={styles.input} value={input} onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleSend()} placeholder="Type a request..." />
-              <button style={styles.sendBtn} onClick={handleSend}>Send</button>
+      <div style={{ flex: 1, padding: 20, overflow: "auto", lineHeight: 1.8 }}>
+        {tab === "api" && <>
+          <p>启动时默认离线。启用密钥后，发送请求会调用 DeepSeek 官方接口，可能产生费用。</p>
+          <p>新密钥仅用于本次桌面进程，切回离线或退出应用即清除。</p>
+          <input style={inputStyle} ref={password} type="password" autoComplete="off" maxLength={4096}
+            aria-label="本次使用的 DeepSeek 密钥" placeholder="输入本次使用的密钥" disabled={busy} />
+          <button style={buttonStyle} disabled={busy} onClick={() => setMode("session")}>本次使用</button>
+          <button style={buttonStyle} disabled={busy} onClick={() => setMode("offline")}>切回离线</button>
+          {desktop.has_saved_key && <>
+            <p>旧配置 ~/.tree-sop/config.json 含明文密钥。只有主动选择后才会使用。</p>
+            <button style={buttonStyle} disabled={busy} onClick={() => setMode("saved")}>本次启用旧密钥</button>
+            <button style={buttonStyle} disabled={busy}
+              onClick={() => confirmClear ? clearSavedKey() : setConfirmClear(true)}>
+              {confirmClear ? "确认从本地文件永久清除" : "清除旧密钥"}
+            </button>
+            {confirmClear && <button style={buttonStyle} onClick={() => setConfirmClear(false)}>取消</button>}
+          </>}
+        </>}
+        {tab === "mcp" && <>
+          <p>仅在本地保存地址，不会连接服务器或执行命令。请勿在地址中填写凭据。</p>
+          {desktop.mcp_servers.map((server, index) => (
+            <div key={index}>
+              {server.name} · {server.origin || "旧配置，地址已隐藏"}
+              <button style={buttonStyle} disabled={busy} onClick={() => editAddress(server.name)}>移除</button>
             </div>
-          </div>
+          ))}
+          <input style={inputStyle} value={name} onChange={e => setName(e.target.value)} placeholder="服务名称" maxLength={100} />
+          <input style={inputStyle} value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/mcp" maxLength={2048} />
+          <button style={buttonStyle} disabled={busy || !name.trim() || !url.trim()} onClick={() => editAddress()}>保存地址</button>
+        </>}
+        {tab === "skills" && <AgentList agents={desktop.agents} />}
+      </div>
+    </> : <main style={styles.main}>
+      <aside style={styles.sidebar}>
+        <div style={styles.sidebarHeader}>技能 · {desktop?.agents.length ?? 0}</div>
+        <AgentList agents={desktop?.agents ?? []} />
+      </aside>
+      <div style={styles.center}>
+        <div style={styles.chatArea} role="log">
+          {!messages.length && desktop && <p>每次发送独立运行一次管道。当前模式为{modes[desktop.key_mode]}。</p>}
+          {messages.map((message, index) => <div key={index} style={styles.message}>{message}</div>)}
+        </div>
+        <div style={styles.inputBar}>
+          <input style={styles.input} value={input} maxLength={102400} disabled={!desktop?.agents.length}
+            onChange={e => setInput(e.target.value)} placeholder="输入本次任务"
+            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.repeat) send(); }} />
+          <button style={styles.sendBtn} onClick={send} disabled={busy || !desktop?.agents.length || !input.trim()}>发送</button>
         </div>
       </div>
-    </div>
-  );
+    </main>}
+    <div role="status" style={styles.status}>{status}</div>
+  </div>;
 };
 
 const styles: Record<string, React.CSSProperties> = {
   container: { display: "flex", flexDirection: "column", height: "100vh", background: "#1e1e1e", color: "#ccc", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", fontSize: 13 },
   titleBar: { display: "flex", alignItems: "center", gap: 10, padding: "8px 14px", background: "#2d2d2d", borderBottom: "1px solid #3c3c3c", userSelect: "none" },
   title: { fontSize: 14, fontWeight: 600, color: "#fff" },
-  subtitle: { fontSize: 11, color: "#666" },
+  subtitle: { fontSize: 11, color: "#aaa" },
   agentsBadge: { marginLeft: "auto", fontSize: 11, background: "#3c3c3c", padding: "2px 8px", borderRadius: 10, display: "flex", alignItems: "center", gap: 6 },
   main: { display: "flex", flex: 1, overflow: "hidden" },
   sidebar: { width: 240, background: "#252526", borderRight: "1px solid #3c3c3c", display: "flex", flexDirection: "column", flexShrink: 0 },
   sidebarHeader: { padding: "10px 14px", fontSize: 10, fontWeight: 600, textTransform: "uppercase", color: "#888", borderBottom: "1px solid #3c3c3c", letterSpacing: 1 },
   agentList: { overflow: "auto", flex: 1 },
   agentCard: { display: "flex", alignItems: "center", gap: 8, padding: "7px 12px", borderBottom: "1px solid #2a2a2a" },
-  agentIcon: { fontSize: 16, flexShrink: 0 },
   agentInfo: { flex: 1, minWidth: 0 },
   agentName: { fontSize: 12, fontWeight: 500, color: "#4fc1ff" },
-  agentDesc: { fontSize: 10, color: "#666", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+  agentDesc: { fontSize: 10, color: "#aaa", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
   agentModel: { fontSize: 9, padding: "1px 6px", borderRadius: 8, color: "#ccc", flexShrink: 0 },
   center: { flex: 1, display: "flex", flexDirection: "column", minWidth: 0 },
   chatArea: { flex: 1, padding: 14, overflow: "auto", fontSize: 13, lineHeight: 1.5 },
-  message: { marginBottom: 6, whiteSpace: "pre-wrap" },
-  bottom: { borderTop: "1px solid #3c3c3c", flexShrink: 0 },
-  terminal: { height: 100, padding: 10, background: "#1a1a1a", fontFamily: "monospace", fontSize: 11, overflow: "auto" },
+  message: { marginBottom: 6, whiteSpace: "pre-wrap", overflowWrap: "anywhere" },
+  status: { minHeight: 38, padding: 10, background: "#1a1a1a", fontFamily: "monospace", fontSize: 11, overflow: "auto" },
   inputBar: { display: "flex", padding: 8, gap: 8, background: "#2d2d2d", borderTop: "1px solid #3c3c3c" },
-  input: { flex: 1, padding: "8px 12px", background: "#3c3c3c", border: "1px solid #555", color: "#ccc", borderRadius: 4, fontSize: 13, outline: "none" },
+  input: { flex: 1, padding: "8px 12px", background: "#3c3c3c", border: "1px solid #555", color: "#ccc", borderRadius: 4, fontSize: 13 },
   sendBtn: { padding: "8px 18px", background: "#0078d4", color: "#fff", border: "none", borderRadius: 4, cursor: "pointer", fontSize: 13, fontWeight: 600 },
 };
 

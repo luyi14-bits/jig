@@ -9,9 +9,10 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from ..settings import settings
+from .config_manager import AgentOverride, ConfigManager
 from .global_constraints import GLOBAL_CONSTRAINTS
-from .skill_def import AgentConfig, HandoverPackage, SessionConfig, SkillDef, SOPNode, ToolDecl
-from .agent_runtime import AgentRuntime, AgentState
+from .skill_def import AgentConfig, HandoverPackage, SessionConfig, SkillDef
+from .agent_runtime import AgentRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,13 @@ class Agent:
 
     def __init__(self, config: AgentConfig) -> None:
         self._config = config
+        self._runtime = AgentRuntime(name=config.skill_name)
         self._session_id: Optional[str] = None
         self._context: Dict[str, Any] = {}
         self._handover_in: Optional[HandoverPackage] = None
         self._handover_out: Optional[HandoverPackage] = None
         self._execution_log: List[str] = []
-        logger.info("Agent 已创建: %s (model=%s)", config.skill_name, config.model_grade)
+        logger.info("Agent 已创建: %s (%s, model=%s)", self.display_name, config.skill_name, config.model_grade)
 
     @property
     def config(self) -> AgentConfig:
@@ -46,6 +48,14 @@ class Agent:
     @property
     def skill_name(self) -> str:
         return self._config.skill_name
+
+    @property
+    def display_name(self) -> str:
+        return self._config.display_name or self.skill_name
+
+    @property
+    def runtime(self) -> AgentRuntime:
+        return self._runtime
 
     @property
     def session_id(self) -> Optional[str]:
@@ -96,7 +106,7 @@ class Agent:
     def log_execution(self, message: str) -> None:
         """记录执行日志。"""
         self._execution_log.append(message)
-        logger.debug("[Agent %s] %s", self._config.skill_name, message)
+        logger.debug("[Agent %s] %s", self.display_name, message)
 
     def write_log(self, task_summary: str, output: str = "", target: str = "") -> None:
         """自动写 LOG.md 留痕。
@@ -117,7 +127,7 @@ class Agent:
 ### 执行：{task_summary}
 - **产出**：{output or "-"}
 - **交接目标**：{target or "-"}
-- **Agent**：{self.skill_name}
+- **Agent**：{self.display_name} ({self.skill_name})
 """
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(entry)
@@ -143,42 +153,41 @@ class AgentFactory:
     }
 
     @classmethod
-    def create_agent(cls, skill_def: SkillDef, attached_skills: Optional[List[SkillDef]] = None) -> Agent:
-        """从 SkillDef 创建 Agent 实例。
+    def create_agent(cls, skill_def: SkillDef, attached_skills: Optional[List[SkillDef]] = None,
+                     *, config: ConfigManager | None = None) -> Agent:
+        """Create an isolated runtime from the same configuration used for inspection."""
+        return Agent(cls.resolve_config(skill_def, attached_skills, config=config))
 
-        Args:
-            skill_def: 解析后的 Skill 定义。
-            attached_skills: 用户挂载的额外 Skill 列表。
+    @classmethod
+    def resolve_config(cls, skill_def: SkillDef, attached_skills: Optional[List[SkillDef]] = None,
+                       *, config: ConfigManager | None = None) -> AgentConfig:
+        """Resolve names, model and policy without reading the user's home directory."""
+        from ..adapters.mcp_client import ToolGuard
 
-        Returns:
-            配置完成的 Agent 实例。
-        """
-        # 确定模型等级
-        model_grade = cls._resolve_model_grade(skill_def)
-
-        # 构建 session 配置
-        session_config = cls._build_session_config(skill_def, model_grade)
-
-        # 构建角色预设（双层 prompt）
-        role_preset = cls._build_role_preset(skill_def, attached_skills)
-
-        # 创建 Agent 配置
-        agent_config = AgentConfig(
+        role = ToolGuard.ROLE_ALIASES.get(skill_def.name, skill_def.name)
+        override = config.resolve_override(skill_def.name, role) if config is not None else AgentOverride()
+        grade = override.model or cls._resolve_model_grade(skill_def, role)
+        explicit = override.model or skill_def.model_name
+        if not explicit and "model" in skill_def.model_fields_set:
+            explicit = skill_def.model
+        session = cls._build_session_config(grade, explicit)
+        return AgentConfig(
             skill_name=skill_def.name,
-            role_preset=role_preset,
-            model_grade=model_grade,
+            display_name=override.display_name or skill_def.agent_name or skill_def.name,
+            role_preset=cls._build_role_preset(skill_def, attached_skills),
+            model_grade=grade,
+            model_override=explicit,
             tools=skill_def.tools,
-            session_config=session_config,
+            allow_tools=override.allow_tools,
+            deny_tools=override.deny_tools,
+            session_config=session,
+            sop_definition=skill_def.sop_definition,
+            attached_skills=attached_skills or [],
             tags=set(skill_def.tags),
         )
 
-        agent = Agent(config=agent_config)
-        agent._runtime = AgentRuntime(name=skill_def.name)
-        agent._runtime._transition_to(AgentState.IDLE)
-        return agent
-
     @classmethod
-    def _resolve_model_grade(cls, skill_def: SkillDef) -> str:
+    def _resolve_model_grade(cls, skill_def: SkillDef, role: str = "") -> str:
         """确定 skill 应该使用哪个模型等级。
 
         优先级：
@@ -186,14 +195,14 @@ class AgentFactory:
         2. skill 名称匹配默认映射
         3. 兜底：flash
         """
-        if skill_def.model in ("pro", "flash"):
+        if "model" in skill_def.model_fields_set and skill_def.model in ("pro", "flash"):
             return skill_def.model
 
         # 检查 skill 类型是否在默认映射中
-        skill_type = skill_def.name.split("-")[0].lower()
+        skill_type = (role or skill_def.name).split("-")[0].lower()
         mapped = settings.default_model_mapping.get(skill_type)
         if mapped:
-            return mapped.value if hasattr(mapped, "value") else mapped
+            return mapped
 
         # 检查标签
         for skill_type_hint in cls.PRO_SKILL_TYPES:
@@ -203,11 +212,14 @@ class AgentFactory:
         return "flash"
 
     @classmethod
-    def _build_session_config(cls, skill_def: SkillDef, model_grade: str) -> SessionConfig:
+    def _build_session_config(cls, model_grade: str, explicit: str | None = None) -> SessionConfig:
         """构建 Session 配置。"""
         is_pro = model_grade == "pro"
+        model = settings.pro_model if is_pro else settings.flash_model
+        if explicit and explicit not in {"pro", "flash"}:
+            model = explicit
         return SessionConfig(
-            model=settings.pro_model if is_pro else settings.flash_model,
+            model=model,
             temperature=settings.pro_temperature if is_pro else settings.flash_temperature,
         )
 

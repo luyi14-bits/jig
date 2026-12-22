@@ -39,7 +39,14 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     commands.add_argument("--market-install", metavar="PACKAGE", help="从可信 wheel 提取 SKILL.md，默认写入 ./skills，支持 name==version")
     commands.add_argument("--market-list", action="store_true", help="列出技能目录中的包")
     commands.add_argument("--hitl-status", action="store_true", help="查看待审批的 HITL 暂停")
+    parser.add_argument("--cache-report", action="store_true", help="输出本次运行的本地响应缓存统计")
+    parser.add_argument("--cache-responses", action="store_true", help="允许本进程复用完全相同的模型响应")
+    parser.add_argument("--eval-pipeline", action="store_true", help="通过配置的模型运行评测集，会产生 API 费用")
     args = parser.parse_args(["--eval", *argv[1:]] if argv and argv[0] == "eval" else argv)
+    if args.eval_pipeline and args.eval is None:
+        parser.error("--eval-pipeline 需要与 --eval 或 eval 一起使用")
+    if (args.cache_report or args.cache_responses) and args.run is None and not args.chat:
+        parser.error("缓存选项需要与 --run 或 --chat 一起使用")
     if args.report is not None and args.eval is None:
         parser.error("--report 需要与 --eval 或 eval 一起使用")
     if args.attach is not None and not args.inspect:
@@ -49,7 +56,7 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     return args
 
 
-def _evaluate(dataset: str, output: str | None) -> None:
+def _evaluate(dataset: str, output: str | None, *, pipeline=False, skill_dir=None) -> int:
     from ..core.eval_runner import EvalExample, EvalRunner
 
     source = Path(dataset).expanduser()
@@ -70,12 +77,28 @@ def _evaluate(dataset: str, output: str | None) -> None:
     except (ValueError, TypeError) as exc:
         raise CommandError("评测集须为非空 JSON 数组，每项含字符串 input 和 expected") from exc
 
-    print(f"评测集: {len(examples)} 条（本地回显基线，不调用模型）")
-    report = EvalRunner().run(f"{source.name} (echo baseline)", examples, lambda text: text)
+    if pipeline:
+        from ..settings import settings
+        if not settings.api_key_configured:
+            raise CommandError("管道评测需要配置 DEEPSEEK_API_KEY，不能用离线演示代替模型")
+        engine = Jig(skills_dir=skill_dir)
+
+        def execute(text):
+            result = engine.run_result(text, include_repo=False)
+            if result.status != "completed":
+                raise RuntimeError("Pipeline did not complete")
+            return result.output
+
+        print(f"评测集: {len(examples)} 条（模型管道）")
+        report = EvalRunner().run(f"{source.name} (pipeline)", examples, execute)
+    else:
+        print(f"评测集: {len(examples)} 条（本地回显基线，不调用模型）")
+        report = EvalRunner().run(f"{source.name} (echo baseline)", examples, lambda text: text)
     target.parent.mkdir(parents=True, exist_ok=True)
     EvalRunner.save_report(report, str(target))
     print(report.summary_text)
     print(f"报告已保存: {target}")
+    return int(pipeline and report.passed_count != report.total)
 
 
 def _serve(asynchronous: bool, skill_dir: str | None) -> None:
@@ -113,12 +136,12 @@ def _skill_path(selected: str | None) -> Path:
 
 def _run(app: Jig, prompt: str) -> int:
     try:
-        result = app.run(prompt)
+        result = app.run_result(prompt)
     except Exception as exc:
         # Provider errors can include request bodies, authentication headers and raw URLs.
         raise CommandError("执行失败，请检查模型配置及网络连接") from exc
-    failed = result.startswith(("❌", "错误:"))
-    print(result, file=sys.stderr if failed else sys.stdout)
+    failed = result.status not in {"completed", "mock"}
+    print(result.summary, file=sys.stderr if failed else sys.stdout)
     return int(failed)
 
 
@@ -168,8 +191,7 @@ def _inspect(registry: SkillRegistry, name: str, attachments: str | None, verbos
 def _dispatch(args: argparse.Namespace) -> int:
     # Local reports, approvals and server startup do not need to scan the working tree.
     if args.eval is not None:
-        _evaluate(args.eval, args.report)
-        return 0
+        return _evaluate(args.eval, args.report, pipeline=args.eval_pipeline, skill_dir=args.skill_dir)
     if args.server or args.server_async:
         _serve(args.server_async, args.skill_dir)
         return 0
@@ -201,11 +223,15 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     directory = _skill_path(args.skill_dir)
     if args.chat or args.run is not None:
-        app = Jig(skills_dir=str(directory))
-        if args.run is not None:
-            return _run(app, args.run.strip())
-        _chat(app)
-        return 0
+        app = Jig(skills_dir=str(directory), cache_responses=args.cache_responses)
+        try:
+            if args.run is not None:
+                return _run(app, args.run.strip())
+            _chat(app)
+            return 0
+        finally:
+            if args.cache_report:
+                print(json.dumps(app.cache_report(), ensure_ascii=False))
 
     registry = SkillRegistry()
     registry.register_skill_dir(directory)
@@ -218,16 +244,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(f"总计: {registry.count()} 个 skill")
     else:
         from ..adapters.cache_engine import CacheEngine
-        from ..adapters.deepseek_adapter import DeepSeekAdapter
-        from ..adapters.model_provider import ModelRouter
 
         print(f"=== Jig 系统概览（来源: {directory}）===")
         print(f"  Skill 总数: {registry.count()}")
         print(f"  Pro skill: {len(registry.list_by_model('pro'))}")
         print(f"  Flash skill: {len(registry.list_by_model('flash'))}")
-        print(f"  Model Router session: {ModelRouter().all_session_ids()}")
         print(f"  Cache 前缀顺序: {' -> '.join(CacheEngine.PREFIX_ORDER)}")
-        print(f"  FC 适配器: {'已降级' if DeepSeekAdapter().fc_fallback_triggered else '已就绪'}")
+        print("  用 --run 或 --chat 配合 --cache-report 查看实测统计")
     return 0
 
 

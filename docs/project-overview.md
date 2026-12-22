@@ -1,6 +1,6 @@
 # Jig 项目简述
 
-**0.6.5 · Python 3.10+ · 源码可用 · [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/luyi14-bits/jig/blob/python/LICENSE)**
+**0.6.6 · Python 3.10+ · 源码可用 · [MITNC-1.0（MIT + NO CLAUDE）](https://github.com/luyi14-bits/jig/blob/python/LICENSE)**
 
 Jig 用 Markdown 文件定义角色，将需求分析、规格拆解、实现和验收串成四个阶段。安装包自带 11 个技能。每个步骤可以接收上一步的摘要，调用方可以在 Python 中自定义管道并处理人工审批。
 

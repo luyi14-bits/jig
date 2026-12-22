@@ -1,66 +1,55 @@
-"""MCP 客户端 — 外部工具集成层。
-
-提供 web-search 等内置 MCP 工具，供 Agent 调用。
-所有 MCP 工具注册到 ModelRouter，按 Agent 白名单分配。
-"""
+"""Synchronous, explicitly configured MCP tool handlers and pre-execution policy."""
 
 from __future__ import annotations
 
+from functools import partial
+from inspect import iscoroutinefunction
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping
 
 logger = logging.getLogger(__name__)
 
 
 class MCPClient:
-    """MCP 工具客户端。
+    """Invoke local handlers or caller-supplied MCP transport wrappers.
 
-    内置工具：
-    - web_search: 搜索网页
-    - fetch_page: 获取页面内容
-
-    后续可扩展：git-ops, file-system 等。
+    Network tools are unavailable until the host binds a handler. No search
+    service, credential discovery or HTTP transport is implicit.
     """
 
-    def __init__(self) -> None:
-        self._tools: Dict[str, Any] = {
-            "web_search": self._web_search,
-            "fetch_page": self._fetch_page,
-        }
+    def __init__(self, tools: Mapping[str, Callable[..., Any]] | None = None, *,
+                 agent_role: str = "pm") -> None:
+        self._role = ToolGuard.ROLE_ALIASES.get(agent_role, agent_role)
+        if self._role not in ToolGuard.WHITELIST:
+            raise ValueError(f"Unknown tool role: {agent_role}")
+        self._tools = dict(tools or {})
+        for name, handler in self._tools.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("A tool name is required")
+            if not callable(handler) or iscoroutinefunction(handler):
+                raise TypeError(f"Expected a synchronous handler for {name}")
 
-    def get_tool(self, name: str):
-        """获取工具函数。"""
-        return self._tools.get(name)
+    def get_tool(self, name: str) -> Callable[..., Any] | None:
+        """Return a guarded entry point, never the raw handler."""
+        return partial(self.call, name) if name in self._tools else None
 
     def list_tools(self) -> List[str]:
-        """列出所有可用工具。"""
-        return list(self._tools.keys())
+        """List configured handlers. Invocation also requires role permission."""
+        return list(self._tools)
 
     def call(self, tool_name: str, **kwargs) -> Any:
-        """调用 MCP 工具。"""
-        tool = self.get_tool(tool_name)
-        if not tool:
-            raise ValueError(f"MCP 工具 '{tool_name}' 不存在，可用: {self.list_tools()}")
-        logger.info("MCP 调用: %s, args=%s", tool_name, kwargs)
+        """Check policy before calling the handler once and preserve its result."""
+        tool = self._tools.get(tool_name)
+        if tool is None:
+            if tool_name in {"web_search", "fetch_page"}:
+                raise RuntimeError(f"MCP tool {tool_name} is not configured")
+            raise ValueError(f"Unknown MCP tool: {tool_name}")
+        arguments = json.dumps(kwargs, ensure_ascii=False) if kwargs else ""
+        if not ToolGuard.check(self._role, tool_name, arguments):
+            raise PermissionError(f"Tool {tool_name} is not permitted for {self._role}")
         return tool(**kwargs)
-
-    def _web_search(self, query: str, max_results: int = 5) -> Dict[str, Any]:
-        """搜索网页（模拟实现，后续接入真实搜索引擎）。"""
-        logger.info("web_search: query=%s, max=%d", query, max_results)
-        return {
-            "query": query,
-            "results": [
-                {"title": f"Result {i+1} for {query}", "url": f"https://example.com/{i}"}
-                for i in range(min(max_results, 3))
-            ],
-        }
-
-    def _fetch_page(self, url: str) -> Dict[str, Any]:
-        """获取页面内容（模拟实现）。"""
-        logger.info("fetch_page: url=%s", url)
-        return {"url": url, "content": f"Simulated content for {url}", "status": 200}
 
 
 class ToolGuard:
@@ -122,8 +111,8 @@ class ToolGuard:
         for denied in cls.DENYLIST:
             if denied.lower() in combined:
                 logger.warning(
-                    "ToolGuard 拦截: %s 尝试调用黑名单工具 %s(%s)",
-                    agent_role, tool_name, tool_args,
+                    "ToolGuard 拦截: %s 尝试调用黑名单工具 %s",
+                    agent_role, tool_name,
                 )
                 return False
 

@@ -223,7 +223,7 @@ class ModelRouter:
         self._versions[name] = self._versions.get(name, 0) + 1
         if set_default or not self._default_provider:
             self._default_provider = name
-        logger.info("Model provider registered: %s (%s)", name, provider.model_name)
+        logger.info("Model provider registered: %s (%s)", name, getattr(provider, "model_name", name))
 
     def get(self, name: str = "") -> BaseModelProvider:
         if not name:
@@ -233,10 +233,10 @@ class ModelRouter:
             raise KeyError(f"No provider registered: {name}. Available: {list(self._providers.keys())}")
         return provider
 
-    def chat(self, messages: List[Dict], provider: str = "", **kwargs) -> ModelResponse:
+    def chat(self, messages: List[Dict], provider: str = "", *, use_cache: bool = True, **kwargs) -> ModelResponse:
         name = provider or self._default_provider
         backend = self.get(name)
-        if kwargs.get("tools"):
+        if not use_cache or kwargs.get("tools") or not hasattr(backend, "model_name"):
             return backend.chat(messages, **kwargs)
 
         # Include the whole request, but never store prompts or credentials in keys.

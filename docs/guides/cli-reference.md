@@ -9,6 +9,8 @@ Run `jig --help` for all options. You can also use `python -m jig.cli` in the en
 | `jig --inspect Luyi14-pm-mentor --attach Luyi14-spec-pipeline` | Preview a combined prompt. The attachment applies to inspection only. |
 | `jig --run "Analyze this request"` | Run once. With no API key, the standard pipeline prints a `[Mock]` offline demonstration. |
 | `jig --chat` | Read prompts interactively. Use `exit`, `quit` or `q` to leave. |
+| `jig --run "Review checkout" --cache-report` | Append local request and hit counters for this run. |
+| `jig --chat --cache-responses --cache-report` | Enable in-memory response reuse for this session and print statistics on exit. |
 | `jig --hitl-status` | Show pending human approvals in the default local checkpoint store. |
 | `jig --market-list` | List packages in the local market directory. |
 | `jig --market-install PACKAGE` | Download a trusted wheel and import its validated `SKILL.md` definitions. |
@@ -46,6 +48,8 @@ jig eval dataset.json --report report.md
 ```
 
 The equivalent flag is `--eval dataset.json`. This baseline compares each input with the expected value using a local echo function. It makes no model requests. The default output for this example is `dataset-report.md`. The CLI rejects a report path pointing to the source dataset.
+
+For a live evaluation, configure a DeepSeek key and use `jig eval dataset.json --eval-pipeline`. This runs each input through the pipeline, sends data to the provider and may incur charges. Missing credentials stop the command. Keep the echo example separate from model-quality measurements.
 
 ## Start an HTTP service
 

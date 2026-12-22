@@ -13,7 +13,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("jig-toolguard")
 except PackageNotFoundError:
-    __version__ = "0.6.5"
+    __version__ = "0.6.6"
 
 from .api import Jig
 from .core.skill_registry import SkillRegistry

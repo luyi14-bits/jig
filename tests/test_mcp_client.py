@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.jig.adapters.mcp_client import MCPClient, ToolGuard
+from jig.adapters.mcp_client import MCPClient, ToolGuard
 
 
 class TestToolGuard:
@@ -28,21 +28,20 @@ class TestMCPClient:
         assert client is not None
 
     def test_list_tools(self):
-        client = MCPClient()
+        client = MCPClient(tools={"web_search": lambda: [], "fetch_page": lambda: {}})
         tools = client.list_tools()
         assert "web_search" in tools
         assert "fetch_page" in tools
 
     def test_call_web_search(self):
-        client = MCPClient()
+        client = MCPClient(tools={"web_search": lambda query: {"results": [query]}})
         result = client.call("web_search", query="jig framework")
-        assert "results" in result
-        assert len(result["results"]) > 0
+        assert result == {"results": ["jig framework"]}
 
     def test_call_fetch_page(self):
-        client = MCPClient()
+        client = MCPClient(tools={"fetch_page": lambda url: {"url": url, "status": 404}})
         result = client.call("fetch_page", url="https://example.com")
-        assert result["status"] == 200
+        assert result == {"url": "https://example.com", "status": 404}
 
     def test_call_unknown_tool_raises(self):
         client = MCPClient()
@@ -50,6 +49,6 @@ class TestMCPClient:
             client.call("nonexistent_tool")
 
     def test_get_tool(self):
-        client = MCPClient()
+        client = MCPClient(tools={"web_search": lambda: []})
         assert client.get_tool("web_search") is not None
         assert client.get_tool("nope") is None

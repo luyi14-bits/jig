@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jig-toolguard"
-version = "0.6.5"
+version = "0.6.6"
 description = "Agent framework with pre-execution safety gates — ToolGuard. DeepSeek-optimized, multi-model, graph orchestration."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

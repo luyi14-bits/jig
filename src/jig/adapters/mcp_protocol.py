@@ -1,6 +1,6 @@
-"""MCP 协议完整支持 — 双向 Server + Client。
+"""Local skill discovery and invocation for Jig HTTP clients.
 
-IDEA-044: MCP 协议完整支持，Jig 可作为 MCP 工具被其他框架调用。
+The HTTP wrapper does not implement a full MCP transport.
 """
 
 from __future__ import annotations
@@ -39,13 +39,21 @@ class MCPServer:
         from ..core.skill_def import SOPNode
         from ..orchestrator.sop_runner import SOPRunner
 
-        if self._registry.get(name) is None:
+        skill = self._registry.get(name)
+        if skill is None:
             return {"error": "Unknown skill", "status": "not_found"}
         prompt = arguments.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 102400:
             return {"error": "A non-empty prompt of at most 102400 characters is required", "status": "invalid"}
         runner = SOPRunner(provider=self._provider, registry=self._registry)
-        result = runner.run(SOPNode(name=name, skill_ref=name), {"user_request": prompt})
+        plan = skill.sop_definition or SOPNode(name=name, skill_ref=name)
+        try:
+            result = runner.run(plan, {"user_request": prompt})
+        except ValueError:
+            return {"error": "Invalid skill plan", "status": "invalid"}
+        if "HITL_PENDING" in result.decisions:
+            return {"status": "pending", "session_id": result.artifacts["session_id"],
+                    "pending_node": result.artifacts["pending_node"]}
         if "PIPELINE_COMPLETED" not in result.decisions:
             return {"error": "Skill execution failed", "status": "failed"}
         return {"result": result.artifacts["output"],

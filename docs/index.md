@@ -14,7 +14,7 @@ print(app.skill_count)
 print(app.run("Review a login flow"))
 ```
 
-Version 0.6.5 bundles 11 skills. The default workflow uses four of them for requirements, specification, implementation and acceptance. With no DeepSeek key configured, a local demo produces output marked `[Mock]`. Configure `DEEPSEEK_API_KEY` only when you want to send prompts to the provider.
+Version 0.6.6 bundles 11 skills. The default workflow uses four of them for requirements, specification, implementation and acceptance. With no DeepSeek key configured, a local demo produces output marked `[Mock]`. Configure `DEEPSEEK_API_KEY` only when you want to send prompts to the provider.
 
 ## Explore the framework
 

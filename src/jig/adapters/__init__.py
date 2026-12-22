@@ -1,5 +1,5 @@
 """Adapters — DeepSeek API 适配层 + 上下文压缩体系。"""
-from .model_provider import ModelRouter, DeepSeekProvider, ModelResponse, StreamChunk
+from .model_provider import ModelRouter, OpenAIProvider
 from .deepseek_adapter import DeepSeekAdapter
 from .cache_engine import CacheEngine, CacheDiagnostic, CacheStats, PrefixSnapshot
 from .context import ContextPartitioner, PartitionedContext
@@ -15,6 +15,7 @@ from .a2a_protocol import A2AMessage, A2ARouter
 
 __all__ = [
     "ModelRouter",
+    "OpenAIProvider",
     "DeepSeekAdapter",
     "CacheEngine",
     "CacheDiagnostic",

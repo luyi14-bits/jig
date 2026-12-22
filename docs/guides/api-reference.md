@@ -14,10 +14,30 @@ print(app.run("Review a feature request"))
 | Argument | Meaning |
 | --- | --- |
 | `skills_dir` | Directory containing skill definitions. An explicit directory overrides `JIG_SKILLS_DIR` and replaces the bundled selection. |
-| `api_key` | Optional DeepSeek key. The default uses `DEEPSEEK_API_KEY` from the process environment or local `.env`. |
+| `api_key` | Pass an empty string to force offline pipeline execution. Optional DeepSeek key. The default uses `DEEPSEEK_API_KEY` from the process environment or local `.env`. |
 | `default_model` | Use `"flash"`, `"pro"` or a provider model name. Omit it to use task-based routing. |
+| `provider` | Inject a model provider. Omit `api_key` when passing a provider. |
+| `config` | Explicit `ConfigManager` for display names, model overrides and tool restrictions. |
+| `cache_responses` | Defaults to `False`. Enable exact response reuse within this instance. |
 
 Both `app.run(prompt)` and `await app.arun(prompt)` return a string. The asynchronous entry point runs the synchronous dispatcher in a worker thread. Cancelling the await does not interrupt work already running in that thread.
+
+## Structured results and integrations
+
+```python
+from jig import Jig
+
+app = Jig(api_key="")
+result = app.run_result("Review checkout", include_repo=False)
+print(result.status, result.session_id, result.completed_steps)
+print(app.cache_report())
+```
+
+- `run_result` exposes `status`, `output` and `summary` separately. Check for `completed`, `mock`, `pending` or `failed`. `run_stream(prompt)` yields SSE frames for the same plan. Each call starts a new execution.
+- `run_skill(name, prompt)` returns a handover for the named skill, including any declared approval gate. `create_runner()` and `graph()` share the application's provider and policy. See [plan examples](../architecture.md).
+- `memory.session(session_id)` returns the latest recorded session event. `memory.recent(agent, limit=20)` reads recent local events for a role. Treat these files as private.
+- `call_tool(skill, name, handlers, **arguments)` checks policy and calls a supplied handler. Register a synchronous external role with `register_adapter(name, adapter)`, invoke `run_external(name, prompt)` and call `close()` when done.
+- `read_image(path, provider=vision_provider)` sends the selected local file to that provider. For the HTTP route `image.read`, configure both `JIG_IMAGE_ROOT` and `app.state.vision_provider` on the server.
 
 ## SOPRunner
 

@@ -1,16 +1,18 @@
-"""
-Data Processing Example — Jig-powered data analysis pipeline.
+"""Exercise the four-stage planning workflow on a dataset description offline."""
 
-Demonstrates using Jig to analyze and transform structured data.
-"""
 from jig import Jig
 
-app = Jig(skills_dir="./skills")
 
 def analyze_dataset(description: str) -> str:
-    prompt = f"Analyze this dataset description and suggest processing steps:\n\n{description}"
-    return app.run(prompt)
+    """Plan a workflow from text only. No CSV files are opened or transformed."""
+    result = Jig(api_key="").run_result(
+        f"Suggest validation and processing steps for this dataset:\n{description}",
+        include_repo=False,
+    )
+    if result.status not in {"mock", "completed"}:
+        raise RuntimeError(result.summary)
+    return f"{' -> '.join(result.completed_steps)}\n{result.output}"
+
 
 if __name__ == "__main__":
-    result = analyze_dataset("CSV with 10k rows, columns: date, revenue, user_id, region")
-    print(f"Analysis: {result}")
+    print(analyze_dataset("CSV with 10k rows and columns date, revenue, user_id and region."))

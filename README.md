@@ -2,11 +2,11 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
-[![Version 0.6.5](https://img.shields.io/badge/version-0.6.5-orange)](CHANGELOG.md)
+[![Version 0.6.6](https://img.shields.io/badge/version-0.6.6-orange)](CHANGELOG.md)
 
 Jig runs role-based AI workflows from Python, a terminal or a local HTTP service. The default workflow passes a request through product analysis, specification, implementation and acceptance review. Each stage receives the preceding output. The SDK returns the last answer and the workflow status.
 
-[中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
+[架构审计与未完成项](docs/reports/architecture-audit-2026-12-22.md) · [中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
 
 ## Quick start
 
@@ -83,6 +83,7 @@ The approval endpoints require `JIG_APPROVAL_TOKEN` and a matching Bearer header
 python -m pip install -e ".[test,server]"
 python -m pytest -m "not network"
 python scripts/auto_test.py
+python scripts/audit_modules.py
 ```
 
 The network tests require credentials and can incur model charges. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).

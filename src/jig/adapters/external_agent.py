@@ -1,25 +1,20 @@
-"""外部 Agent 兼容层（Meta-Harness）。
-
-IDEA-049: 让 Claude Code / Codex / Cursor / Pi 等第三方 Agent 
-能接入 Jig 的硬约束管控体系。
-"""
+"""Explicit external-agent bindings. No local inference fallback or implicit CLI launch."""
 
 from __future__ import annotations
 
-import logging
-from typing import Any, Dict, Optional
+from inspect import iscoroutinefunction
+from typing import Any, Callable, Dict, Optional
 
-from .mcp_protocol import MCPServer
+from .a2a_protocol import A2AMessage, A2ARouter
 from ..core.skill_registry import SkillRegistry
 
-logger = logging.getLogger(__name__)
+
+class AdapterUnavailableError(RuntimeError):
+    """The requested external adapter is missing or stopped."""
 
 
 class ExternalAgentAdapter:
-    """外部 Agent 适配器基类。
-
-    实现 start / send / stop / observe 生命周期。
-    """
+    """Synchronous adapter lifecycle owned by MetaHarness."""
 
     def start(self, config: Dict[str, Any]) -> None:
         raise NotImplementedError
@@ -32,61 +27,69 @@ class ExternalAgentAdapter:
 
 
 class ClaudeCodeAdapter(ExternalAgentAdapter):
-    """Claude Code 适配器。"""
+    """Compatibility adapter for an explicitly supplied synchronous sender."""
 
-    def start(self, config: Dict[str, Any] = None) -> None:
-        logger.info("Claude Code 适配器已启动")
+    def __init__(self, sender: Callable[[str], str] | None = None):
+        self._sender = sender
+        self._started = False
+
+    def start(self, config: Dict[str, Any] | None = None) -> None:
+        if self._sender is None:
+            raise AdapterUnavailableError("External sender is not configured")
+        if not callable(self._sender) or iscoroutinefunction(self._sender):
+            raise TypeError("A synchronous sender is required")
+        self._started = True
 
     def send(self, prompt: str) -> str:
-        from ..orchestrator.dispatcher import Dispatcher
-        d = Dispatcher()
-        return d.handle(prompt)
+        if not self._started or self._sender is None:
+            raise AdapterUnavailableError("External adapter is not running")
+        return self._sender(prompt)
 
     def stop(self) -> None:
-        logger.info("Claude Code 适配器已停止")
+        self._started = False
 
 
 class MetaHarness:
-    """Meta-Harness — 统一管理外部 Agent 的接入和硬约束穿透。
+    """Route messages to explicitly registered adapters.
 
-    外部 Agent 的工具调用经过 ToolGuard 三层拦截后，
-    才能访问 Jig 的内部 Agent。
+    Tool execution inside another application remains that application's
+    responsibility. Bind operations hosted by Jig through MCPClient.
     """
 
     def __init__(self, registry: Optional[SkillRegistry] = None) -> None:
-        if registry is None:
-            from ..skill_paths import resolve_skills_dir
-            registry = SkillRegistry()
-            registry.register_skill_dir(resolve_skills_dir())
-            registry.load_all()
+        # Retain the original constructor for callers that also manage skills.
         self._registry = registry
-        self._mcp = MCPServer(self._registry)
+        self._router = A2ARouter()
         self._adapters: Dict[str, ExternalAgentAdapter] = {}
 
     def register_adapter(self, name: str, adapter: ExternalAgentAdapter) -> None:
-        """注册外部 Agent 适配器。
-
-        Args:
-            name: 适配器名称（如 'claude-code', 'codex'）
-            adapter: ExternalAgentAdapter 实例
-        """
-        self._adapters[name] = adapter
+        """Start an adapter before exposing it to callers."""
+        if not isinstance(name, str) or not name.strip() or name in self._adapters:
+            raise ValueError("Expected a unique, non-empty adapter name")
+        if any(not callable(getattr(adapter, method, None)) or iscoroutinefunction(getattr(adapter, method))
+               for method in ("start", "send", "stop")):
+            raise TypeError("Expected synchronous start, send and stop methods")
         adapter.start({})
+        self._router.register(name, lambda msg: adapter.send(msg.payload["prompt"]))
+        self._adapters[name] = adapter
 
     def route(self, source: str, prompt: str) -> str:
-        """路由请求到指定的外部 Agent 或默认 PM Agent。
+        """Send a prompt to the named adapter without substituting a local agent."""
+        if source not in self._adapters:
+            raise AdapterUnavailableError(f"External agent {source} is not configured")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("A non-empty prompt is required")
+        result = self._router.dispatch(A2AMessage("jig", source, "send", {"prompt": prompt}))
+        if not isinstance(result, str) or not result.strip():
+            raise RuntimeError("External agent returned an empty or invalid response")
+        return result
 
-        优先走已注册的外部 Agent 适配器；
-        未注册则回退到 PM Agent。
+    def close(self) -> None:
+        """Remove all routes and stop all registered adapters, even on failure."""
+        from contextlib import ExitStack
 
-        Args:
-            source: 来源适配器名称
-            prompt: 用户输入
-
-        Returns:
-            外部 Agent 或 PM Agent 的响应字符串
-        """
-        adapter = self._adapters.get(source)
-        if adapter:
-            return adapter.send(prompt)
-        return self._mcp.call_tool("Luyi14-pm-mentor", {"prompt": prompt})
+        self._router = A2ARouter()
+        with ExitStack() as stack:
+            for adapter in self._adapters.values():
+                stack.callback(adapter.stop)
+            self._adapters.clear()

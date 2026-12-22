@@ -5,10 +5,8 @@ IDEA-040: 实时流式输出，对标 Reasonix streaming。
 
 from __future__ import annotations
 import json
-import logging
+from threading import Condition
 from typing import Any, Dict, Generator, List
-
-logger = logging.getLogger(__name__)
 
 
 class StreamEvent:
@@ -21,23 +19,41 @@ class StreamEvent:
 
 
 class StreamManager:
-    """SSE 流管理器。"""
+    """Optional in-process SSE fan-out. Each subscription has a single reader."""
 
     def __init__(self) -> None:
-        self._subscribers: List[Any] = []
+        self._changed = Condition()
+        # Use identity because two empty subscription lists compare equal.
+        self._subscribers: dict[int, List[StreamEvent]] = {}
 
-    def subscribe(self) -> Any:
+    def subscribe(self) -> List[StreamEvent]:
         queue: List[StreamEvent] = []
-        self._subscribers.append(queue)
+        with self._changed:
+            self._subscribers[id(queue)] = queue
         return queue
+
+    def unsubscribe(self, queue: List[StreamEvent]) -> None:
+        """Drop pending events and wake an idle reader on disconnect."""
+        with self._changed:
+            if self._subscribers.pop(id(queue), None) is not None:
+                queue.clear()
+                self._changed.notify_all()
 
     def publish(self, event: str, data: Any) -> None:
         msg = StreamEvent(event, data)
-        for q in self._subscribers:
-            q.append(msg)
+        with self._changed:
+            for queue in self._subscribers.values():
+                queue.append(msg)
+            self._changed.notify_all()
 
     def generate(self, queue: List[StreamEvent]) -> Generator[str, None, None]:
-        while True:
-            while queue:
-                yield str(queue.pop(0))
-            yield ""
+        try:
+            while True:
+                with self._changed:
+                    self._changed.wait_for(lambda: queue or id(queue) not in self._subscribers)
+                    if id(queue) not in self._subscribers:
+                        return
+                    event = queue.pop(0)
+                yield str(event)
+        finally:
+            self.unsubscribe(queue)

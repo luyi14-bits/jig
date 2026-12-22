@@ -118,9 +118,13 @@ class AgentRuntime:
 
     # ---- Public API ----
 
-    def run(self, task: Callable, context: Optional[Dict] = None) -> AgentResult:
+    def run(self, task: Callable, context: Optional[Dict] = None, *, max_retries: int | None = None,
+            terminal_errors: tuple[type[Exception], ...] = ()) -> AgentResult:
         """执行 Agent 任务。失败自动走 fail→summarize→upgrade→retry 闭环。"""
-        # Checkpoints and lessons survive across tasks; each run has its own budget.
+        retry_limit = self._max_retries if max_retries is None else max_retries
+        if retry_limit < 0:
+            raise ValueError("max_retries must be non-negative")
+        # Checkpoints and lessons survive across tasks. Each run has its own budget.
         self._retry_count = 0
         self._upgrade_history = []
         if context:
@@ -142,7 +146,7 @@ class AgentRuntime:
                 self._lessons.append(lesson)
                 logger.info("%s: 失败总结 — %s", self._name, lesson.cause)
 
-                if self._retry_count > self._max_retries:
+                if isinstance(e, terminal_errors) or self._retry_count > retry_limit:
                     self._transition_to(AgentState.DONE)
                     return AgentResult(
                         success=False, error=str(e), retries=self._retry_count,

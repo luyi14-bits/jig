@@ -1,20 +1,35 @@
-"""
-Web Tool Example — Jig-powered code review assistant.
+"""Offline review demo. Use the optional ASGI factory to expose POST /review."""
 
-Demonstrates using Jig's SOP pipeline through a web interface.
-"""
 from jig import Jig
-import json
 
-app = Jig(skills_dir="./skills")
 
-def review_code(code_snippet: str) -> str:
-    """Send code for review through the SOP pipeline."""
-    prompt = f"Review this code for security and quality issues:\n\n```python\n{code_snippet}\n```"
-    return app.run(prompt)
+def review_code(code_snippet: str) -> dict:
+    """Treat the snippet as text, even when a provider key exists locally."""
+    result = Jig(api_key="").run_skill(
+        "Luyi14-code-review", f"Review this Python snippet for readability:\n{code_snippet}"
+    )
+    if "PIPELINE_COMPLETED" not in result.decisions:
+        raise RuntimeError(result.summary)
+    return {"mock": result.artifacts["mock"], "output": result.artifacts["output"]}
+
+
+def create_app():
+    """Create the optional local API. Importing this module starts no listener."""
+    from fastapi import FastAPI
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class ReviewRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        code: str = Field(max_length=2000, pattern=r"\S")
+
+    app = FastAPI(title="Jig offline review demo")
+
+    @app.post("/review")
+    def review(request: ReviewRequest) -> dict:
+        return review_code(request.code)
+
+    return app
+
 
 if __name__ == "__main__":
-    sample = "def login(password):\n    return eval(password)"
-    print("Reviewing sample code...")
-    result = review_code(sample)
-    print(f"Result: {result}")
+    print(review_code("def add(a, b):\n    return a + b")["output"])

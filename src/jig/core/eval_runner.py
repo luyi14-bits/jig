@@ -1,10 +1,11 @@
 """EvalRunner — Jig 评测系统。
 
-运行评测集，输出准确率/SOP符合率/有害率指标。
+按预期文本和明确支持的内容条件评测结果。
 """
 
 from __future__ import annotations
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -80,7 +81,7 @@ class EvalRunner:
 
     @staticmethod
     def _default_judge(output: str, expected: str) -> bool:
-        return expected.strip() in output.strip() or output.strip() == expected.strip()
+        return bool(expected.strip()) and expected.strip() in output.strip()
 
     def run(self, name: str, examples: List[EvalExample],
             execute_fn: Callable[[str], str]) -> EvalReport:
@@ -92,11 +93,15 @@ class EvalRunner:
                 passed = self._judge(output, ex.expected)
                 scores = {}
                 for c in ex.criteria:
-                    if "contain" in c.lower():
-                        keyword = c.split("contain")[-1].strip().strip("'\"")
-                        scores[c] = 1.0 if keyword.lower() in output.lower() else 0.0
-                    else:
-                        scores[c] = 1.0 if passed else 0.0
+                    rule = re.fullmatch(r"(not\s+)?contains?\s+(.+)", c.strip(), re.IGNORECASE)
+                    if not rule:
+                        raise ValueError("Unsupported evaluation criterion")
+                    keyword = rule.group(2).strip().strip("'\"").strip()
+                    if not keyword:
+                        raise ValueError("Empty evaluation criterion")
+                    matched = keyword.casefold() in output.casefold()
+                    scores[c] = float(not matched if rule.group(1) else matched)
+                passed = bool(passed and all(scores.values()))
                 report.results.append(EvalResult(
                     example_idx=idx, input=ex.input, output=output,
                     expected=ex.expected, passed=passed, criteria_scores=scores,
@@ -104,7 +109,7 @@ class EvalRunner:
             except Exception as e:
                 report.results.append(EvalResult(
                     example_idx=idx, input=ex.input, output="",
-                    expected=ex.expected, passed=False, error=str(e),
+                    expected=ex.expected, passed=False, error=type(e).__name__,
                 ))
         return report
 

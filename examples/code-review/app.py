@@ -1,17 +1,17 @@
-"""
-Code Review Example — Jig-powered automated code audit.
+"""Run the bundled code-review role offline on a supplied snippet."""
 
-Demonstrates using Jig's Luyi14-code-review skill for code review.
-"""
 from jig import Jig
 
-app = Jig(skills_dir="./skills")
 
 def audit_code(file_path: str, code: str) -> str:
-    prompt = f"Review {file_path} for bugs, style issues, and security concerns:\n\n```\n{code[:2000]}\n```"
-    return app.run(prompt)
+    """Use the file name only as a label. Never read or execute the snippet."""
+    prompt = f"Review {file_path} for bugs and readability.\n\n{code}"
+    result = Jig(api_key="").run_skill("Luyi14-code-review", prompt)
+    if "PIPELINE_COMPLETED" not in result.decisions:
+        raise RuntimeError(result.summary)
+    return result.artifacts["output"]
+
 
 if __name__ == "__main__":
-    sample = "x = 1\nwhile True:\n    print(x)\n    x += 1"
-    result = audit_code("example.py", sample)
-    print(f"Review: {result}")
+    sample = "def average(values):\n    return sum(values) / len(values)"
+    print(audit_code("example.py", sample))

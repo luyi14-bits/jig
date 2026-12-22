@@ -12,7 +12,7 @@ from .sop_runner import SOPRunner, SOPNode, SOPCheckpoint, AgentExecutionError
 from .graph_engine import GraphOrchestrator, GraphNode, GraphEdge
 from .loop_engine import LoopEngine, LoopConfig, LoopStatus
 from .circuit_breaker import CircuitBreaker, DriftDetector
-from .memory import MemoryRouter, Consolidator
+from .memory import LocalStore, MemoryManager, MemoryRouter, Consolidator
 
 __all__ = [
     "OrchestratorBase",
@@ -34,7 +34,8 @@ __all__ = [
     "LoopStatus",
     "CircuitBreaker",
     "DriftDetector",
-    "Memory",
+    "LocalStore",
+    "MemoryManager",
     "MemoryRouter",
     "Consolidator",
 ]

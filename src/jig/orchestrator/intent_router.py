@@ -50,3 +50,10 @@ def hyde_rewrite(query: str) -> str:
     return expanded
 
 
+def decomp_intent(query: str, limit: int = 8) -> list[str]:
+    """Extract ordered clauses for retrieval only. Never rewrite the user's task."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    clauses = re.split(r"(?:[；;\n]+|[，,]\s*(?=然后|同时|最后|再|并且|then\b|and\b))",
+                       query, maxsplit=limit - 1, flags=re.IGNORECASE) if limit > 1 else [query]
+    return [part.strip() for part in clauses if part.strip()]

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 
 from pydantic import BaseModel, Field
 
@@ -23,7 +23,7 @@ class ToolDecl(BaseModel):
 
     描述 Agent 可以使用的工具类型和访问方式。
     """
-    name: str = Field(description="工具名称（全局唯一）")
+    name: str = Field(pattern=r"^\S(?:[^\r\n]*\S)?$", description="工具名称（全局唯一）")
     tool_type: ToolType = Field(description="工具类型")
     endpoint: Optional[str] = Field(default=None, description="工具端点 URL 或命令路径")
     description: str = Field(default="", description="工具功能描述")
@@ -43,7 +43,7 @@ class SOPNode(BaseModel):
     sub_steps: List[SOPNode] = Field(default_factory=list, description="子 SOP 节点列表（树形结构）")
     max_retries: int = Field(default=3, description="子节点执行失败时的最大重试次数")
     timeout_seconds: Optional[int] = Field(default=None, description="节点执行超时秒数")
-    requires_approval: bool = Field(default=False, description="设为 True 时执行前暂停，等待 approve/reject")
+    requires_approval: bool = Field(default=False, strict=True, description="设为 True 时执行前暂停，等待 approve/reject")
 
 
 class SkillDef(BaseModel):
@@ -54,13 +54,14 @@ class SkillDef(BaseModel):
     name: str = Field(description="Skill 名称（全局唯一标识符）")
     description: str = Field(description="Skill 功能描述（≤200 字符）")
     tools: List[ToolDecl] = Field(default_factory=list, description="Skill 声明的工具列表")
-    model: str = Field(default="flash", description="模型等级: pro / flash")
-    model_name: Optional[str] = Field(default=None, description="指定具体模型名称（可选覆盖）")
+    model: Literal["pro", "flash"] = Field(default="flash", description="模型等级: pro / flash")
+    model_name: Optional[str] = Field(default=None, pattern=r"^\S+$", description="指定具体模型名称（可选覆盖）")
     sub_skills: List[str] = Field(default_factory=list, description="子 Skill 引用列表（树形 SOP）")
+    sop_definition: Optional[SOPNode] = Field(default=None, description="技能中显式声明的 SOP 树")
     tags: List[str] = Field(default_factory=list, description="标签分类")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="自定义元数据")
     body: str = Field(default="", description="SKILL.md frontmatter 之后的 Markdown 正文（Agent system prompt）")
-    agent_name: Optional[str] = Field(default=None, description="用户自定义 Agent 显示名")
+    agent_name: Optional[str] = Field(default=None, pattern=r"^[^\r\n]+$", description="用户自定义 Agent 显示名")
 
 
 class SessionConfig(BaseModel):
@@ -84,13 +85,24 @@ class AgentConfig(BaseModel):
     从 SkillDef 转换而来，用于实例化 Agent。
     """
     skill_name: str = Field(description="来源 skill 名称")
+    display_name: str = Field(default="", description="界面与日志使用的别名，不改变技能标识")
     role_preset: str = Field(description="角色预设（system prompt）")
     model_grade: str = Field(description="模型等级: pro / flash")
+    model_override: Optional[str] = Field(default=None, description="显式模型名称或等级，缺省时使用动态路由")
+    allow_tools: frozenset[str] | None = Field(default=None, description="额外允许范围，空集合禁用全部工具")
+    deny_tools: frozenset[str] = Field(default_factory=frozenset, description="额外禁用工具名")
     tools: List[ToolDecl] = Field(default_factory=list, description="可用工具列表")
     session_config: SessionConfig = Field(description="Session 配置")
     sop_definition: Optional[SOPNode] = Field(default=None, description="SOP 树定义（如适用）")
     tags: Set[str] = Field(default_factory=set, description="标签集合")
     attached_skills: List["SkillDef"] = Field(default_factory=list, description="用户挂载的额外 Skill 定义")
+
+    def permits_tool(self, name: str) -> bool:
+        """Apply local restrictions in addition to the mandatory ToolGuard checks."""
+        category = name.split("(", 1)[0].strip()
+        if name in self.deny_tools or category in self.deny_tools:
+            return False
+        return self.allow_tools is None or name in self.allow_tools or category in self.allow_tools
 
 
 class HandoverPackage(BaseModel):

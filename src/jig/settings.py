@@ -11,6 +11,9 @@ from typing import Dict, Literal, Optional, TYPE_CHECKING
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+if TYPE_CHECKING:
+    from .core.config_manager import ConfigManager
+
 
 class Settings(BaseSettings):
     """全局配置，从环境变量 / .env 文件加载。
@@ -25,10 +28,13 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── DeepSeek API ──
-    deepseek_api_key: str = Field(default="", description="DeepSeek API Key，通过环境变量注入")
+    deepseek_api_key: str = Field(
+        default="", repr=False, exclude=True, description="DeepSeek API Key，通过环境变量注入",
+    )
     deepseek_base_url: str = Field(
         default="https://api.deepseek.com/v1",
         description="DeepSeek API 基础 URL",

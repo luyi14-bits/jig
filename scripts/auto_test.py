@@ -266,7 +266,7 @@ def test_context_partitioner() -> bool:
 
         api_msgs = partitioner.build_api_messages()
         # volatile 不应出现在 API 消息中
-        assert len(api_msgs) == 4, f"expected 3, got {len(api_msgs)}"
+        assert len(api_msgs) == 4, f"expected 4, got {len(api_msgs)}"
         print("[OK] Context 分区: volatile 区不发给 API")
 
         return True
@@ -300,9 +300,16 @@ def test_orchestrator() -> bool:
             resolved.append(name)
             return AgentFactory.create_agent(SkillDef(name=name, description="self-test"))
 
-        orch = SequentialOrchestrator(agent_resolver=resolver)
-        result = orch.execute(sop, {})
+        def increment(agent, node, context):
+            value = context["artifacts"]["value"]
+            if node.name == "step2":
+                assert agent.get_context("previous_summary") == "41"
+            return agent.prepare_handover("", str(value + 1), artifacts={"value": value + 1})
+
+        orch = SequentialOrchestrator(agent_resolver=resolver, executor=increment)
+        result = orch.execute(sop, {"artifacts": {"value": 40}})
         assert result.source_agent == "test-skill-2"
+        assert result.summary == "42" and result.artifacts == {"value": 42}
         assert resolved == ["test-skill-1", "test-skill-2"]
         assert all(entry["status"] != "跳过" for entry in orch.execution_log)
         print("[OK] SOP 编排: 顺序调度执行正确")

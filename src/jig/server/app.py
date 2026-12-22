@@ -68,7 +68,7 @@ else:
             _sessions[sid] = StatusResponse(session_id=sid, status="running")
         start = time.monotonic()
         try:
-            dispatch = Dispatcher().dispatch(request.prompt, include_repo=False, context=request.context)
+            dispatch = Dispatcher().dispatch(request.prompt, include_repo=False, context=request.context, session_id=sid)
             result = StatusResponse(session_id=sid, status=dispatch.status,
                                     result={"summary": dispatch.summary, "session": sid})
         except Exception as exc:
@@ -113,6 +113,8 @@ else:
         tools = _mcp_server().list_tools()
         if os.getenv("JIG_IMAGE_ROOT"):
             tools.append({"name": "vision.describe_image", "description": "Describe a local image"})
+            if getattr(app.state, "vision_provider", None) is not None:
+                tools.append({"name": "image.read", "description": "Send a permitted image to the configured provider"})
         return {"tools": tools}
 
     def _image_path(value: str) -> Path:
@@ -136,8 +138,23 @@ else:
         if req.name in {"vision.describe_image", "image.read"}:
             path = _image_path(req.arguments.get("path"))
             if req.name == "image.read":
-                # There is no configured external vision router in this service.
-                raise HTTPException(503, "External vision provider not configured")
+                provider = getattr(app.state, "vision_provider", None)
+                if provider is None:
+                    raise HTTPException(503, "External vision provider not configured")
+                from ..adapters.model_provider import ModelRouter
+                from ..contrib.image_reader import ImageReader
+                router = ModelRouter()
+                router.register("vision", provider)
+                prompt = req.arguments.get("prompt", "请详细描述这张图片的内容")
+                if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 102400:
+                    raise HTTPException(422, "Invalid prompt")
+                try:
+                    answer = ImageReader(router=router, provider="vision").describe_file(path, prompt)
+                except ValueError as exc:
+                    raise HTTPException(422, "Invalid image") from exc
+                except Exception as exc:
+                    raise HTTPException(502, "Vision request failed") from exc
+                return {"result": answer}
             from ..contrib.vision_tool import VisionTool
             return {"result": VisionTool().analyze(str(path))}
         reply = _mcp_server().invoke(req.name, req.arguments)

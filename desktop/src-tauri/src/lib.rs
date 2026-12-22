@@ -1,112 +1,189 @@
-use std::process::Command;
-use std::path::PathBuf;
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+use serde_json::{json, Value};
+use std::{env, path::PathBuf, process::Stdio, time::Duration};
+use tauri::{AppHandle, Manager, State};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 
-/// 列出所有已加载的 Agent
-#[tauri::command]
-fn list_skills(skill_dir: String) -> Result<String, String> {
-    let output = Command::new("python")
-        .args(["-m", "src.agent_harness.cli.main", "--skill-dir", &skill_dir, "--list"])
-        .output()
-        .map_err(|e| format!("Python 调用失败: {}", e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let skills: Vec<String> = stdout.lines()
-        .filter(|l| l.contains("🚀") || l.contains("⚡"))
-        .map(|l| {
-            let trimmed = l.trim_start();
-            let model = if trimmed.starts_with("🚀") { "pro" } else { "flash" };
-            let after_emoji = trimmed.splitn(2, ' ').nth(1).unwrap_or("");
-            let name = after_emoji.split(':').next().unwrap_or("").trim();
-            format!(r#"{{"name":"{}","model":"{}"}}"#, name, model)
-        }).collect();
-    Ok(format!("[{}]", skills.join(",")))
+#[derive(Default)]
+enum Credential {
+    #[default]
+    Offline,
+    Session(String),
+    Saved,
 }
 
-/// 运行 SOP 管道
-#[tauri::command]
-fn run_pipeline(prompt: String, skill_dir: String) -> Result<String, String> {
-    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let src_path = current_dir.join("src");
-    let output = Command::new("python")
-        .arg("-c")
-        .arg(&format!(
-            "import sys; sys.path.insert(0,'{}'); from agent_harness.orchestrator.dispatcher import Dispatcher; d=Dispatcher(skill_dir='{}'); print(d.handle('{}'))",
-            src_path.to_string_lossy().replace("\\", "\\\\"),
-            skill_dir.replace("\\", "\\\\"),
-            prompt.replace('\'', "\\'")
-        )).output().map_err(|e| format!("Pipeline 执行失败: {}", e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if stdout.is_empty() && !stderr.is_empty() {
-        return Err(format!("引擎错误: {}", stderr.lines().last().unwrap_or("unknown")));
+impl Credential {
+    fn mode(&self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Session(_) => "session",
+            Self::Saved => "saved",
+        }
     }
-    Ok(stdout.trim().to_string())
 }
 
-// ── 配置统一访问（config.json） ──
-fn config_path() -> PathBuf {
-    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".tree-sop").join("config.json")
-}
+// Serialize edits and executions to avoid overlapping config writes or key switches.
+#[derive(Default)]
+struct Session(Mutex<Credential>);
 
-fn read_config() -> serde_json::Value {
-    let path = config_path();
-    if !path.exists() { return serde_json::json!({}); }
-    let content = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
-    serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
-}
-
-fn write_config(config: &serde_json::Value) -> Result<(), String> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+fn interpreter() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("JIG_PYTHON") {
+        let path = PathBuf::from(path);
+        return if path.is_absolute() && path.is_file() {
+            Ok(path)
+        } else {
+            Err("JIG_PYTHON 应为 Python 解释器的绝对路径。".into())
+        };
     }
-    let json = serde_json::to_string_pretty(config).map_err(|e| format!("JSON 序列化失败: {}", e))?;
-    std::fs::write(&path, json)
-        .map_err(|e| format!("写入配置失败: {}", e))
+    let relative = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
+    if let Some(venv) = env::var_os("VIRTUAL_ENV") {
+        let path = PathBuf::from(venv).join(relative);
+        if path.is_absolute() && path.is_file() {
+            return Ok(path);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv").join(relative);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let executable = if cfg!(windows) { "python.exe" } else { "python3" };
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(executable))
+        .find(|path| path.is_file())
+        .ok_or_else(|| "未找到 Python，请将 JIG_PYTHON 指向装有 Jig 的解释器。".into())
 }
 
-/// 读取完整配置（JSON）
+async fn bridge(app: &AppHandle, request: Value) -> Result<Value, String> {
+    let workdir = app.path().app_local_data_dir().map_err(|_| "找不到应用数据目录。")?;
+    std::fs::create_dir_all(&workdir).map_err(|_| "无法创建应用数据目录。")?;
+    let input = serde_json::to_vec(&request).map_err(|_| "无法编码请求。")?;
+    if input.len() > 1024 * 1024 {
+        return Err("请求过大。".into());
+    }
+    let mut command = Command::new(interpreter()?);
+    command
+        .args(["-I", "-m", "jig.desktop_bridge"])
+        .current_dir(workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    // Never interpolate user input in a command line or forward a Python traceback.
+    let mut child = command.spawn().map_err(|_| "无法启动 Python，请检查 JIG_PYTHON。")?;
+    let mut stdin = child.stdin.take().ok_or("无法打开引擎输入。")?;
+    let output = timeout(Duration::from_secs(300), async move {
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "引擎超时，已停止等待。任务可能已发出，请勿重复提交。")?
+    .map_err(|_| "引擎通信失败。")?;
+
+    if output.stdout.len() > 2 * 1024 * 1024 {
+        return Err("引擎响应过大。".into());
+    }
+    let mut response: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "引擎未返回 JSON，请确认 JIG_PYTHON 对应的环境已安装当前版本的 jig-toolguard。")?;
+    if !output.status.success() || response["ok"] != true {
+        return Err(response["error"].as_str().unwrap_or("引擎调用失败。").to_owned());
+    }
+    if !response["data"].is_object() {
+        return Err("引擎返回内容不完整。".into());
+    }
+    Ok(response["data"].take())
+}
+
 #[tauri::command]
-fn get_config() -> Result<String, String> {
-    Ok(read_config().to_string())
+async fn list_skills(app: AppHandle, state: State<'_, Session>) -> Result<Value, String> {
+    let key = state.inner().0.lock().await;
+    let mut data = bridge(&app, json!({"action": "list_skills"})).await?;
+    data["key_mode"] = json!(key.mode());
+    Ok(data)
 }
 
-/// 保存 DeepSeek API Key
 #[tauri::command]
-fn save_api_key(value: String) -> Result<String, String> {
-    if value.is_empty() {
-        return Err("API Key 不能为空".to_string());
+async fn run_pipeline(
+    app: AppHandle,
+    state: State<'_, Session>,
+    prompt: String,
+) -> Result<Value, String> {
+    let key = state.inner().0.try_lock().map_err(|_| "引擎忙，请稍后再试。")?;
+    let mut request = json!({"action": "run_pipeline", "mode": key.mode(), "prompt": prompt});
+    if let Credential::Session(value) = &*key {
+        request["key"] = json!(value);
     }
-    let mut config = read_config();
-    config["deepseek_api_key"] = serde_json::json!(value);
-    write_config(&config)?;
-    Ok(config.to_string())
+    bridge(&app, request).await
 }
 
-/// 添加 MCP Server（存入 config.json.mcp_servers）
 #[tauri::command]
-fn add_mcp_server(name: String, url: String) -> Result<String, String> {
-    if name.is_empty() || url.is_empty() {
-        return Err("Name 和 URL 不能为空".to_string());
+async fn set_key_mode(
+    state: State<'_, Session>,
+    mode: String,
+    value: Option<String>,
+) -> Result<String, String> {
+    let mut key = state.inner().0.lock().await;
+    *key = match mode.as_str() {
+        "offline" => Credential::Offline,
+        "saved" => Credential::Saved,
+        "session" => {
+            let value = value.unwrap_or_default();
+            if value.is_empty() || value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("请输入有效密钥。".into());
+            }
+            Credential::Session(value)
+        }
+        _ => return Err("未知密钥模式。".into()),
+    };
+    Ok(key.mode().to_owned())
+}
+
+#[tauri::command]
+async fn clear_saved_key(app: AppHandle, state: State<'_, Session>) -> Result<Value, String> {
+    let mut key = state.inner().0.lock().await;
+    let mut data = bridge(&app, json!({"action": "clear_saved_key"})).await?;
+    if matches!(*key, Credential::Saved) {
+        *key = Credential::Offline;
     }
-    let mut config = read_config();
-    let servers = config["mcp_servers"].as_array_mut();
-    if let Some(s) = servers {
-        s.push(serde_json::json!({"name": name, "url": url}));
-    } else {
-        config["mcp_servers"] = serde_json::json!([{"name": name, "url": url}]);
-    }
-    write_config(&config)?;
-    Ok(config["mcp_servers"].to_string())
+    data["key_mode"] = json!(key.mode());
+    Ok(data)
+}
+
+#[tauri::command]
+async fn add_mcp_server(
+    app: AppHandle,
+    state: State<'_, Session>,
+    name: String,
+    url: String,
+) -> Result<Value, String> {
+    let _guard = state.inner().0.lock().await;
+    bridge(&app, json!({"action": "add_mcp_server", "name": name, "url": url})).await
+}
+
+#[tauri::command]
+async fn remove_mcp_server(
+    app: AppHandle,
+    state: State<'_, Session>,
+    name: String,
+) -> Result<Value, String> {
+    let _guard = state.inner().0.lock().await;
+    bridge(&app, json!({"action": "remove_mcp_server", "name": name})).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
-            list_skills, run_pipeline,
-            get_config, save_api_key, add_mcp_server
+            list_skills, run_pipeline, set_key_mode, clear_saved_key, add_mcp_server, remove_mcp_server
         ])
         .run(tauri::generate_context!())
-        .expect("启动 AgentHarness 桌面应用失败");
+        .expect("启动 Jig 桌面应用失败");
 }
