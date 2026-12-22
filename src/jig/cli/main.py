@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ..api import Jig
+from ..runtime import runtime_options
 from ..core.agent_factory import AgentFactory
 from ..core.skill_registry import SkillRegistry
 
@@ -39,6 +40,9 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     commands.add_argument("--market-install", metavar="PACKAGE", help="从可信 wheel 提取 SKILL.md，默认写入 ./skills，支持 name==version")
     commands.add_argument("--market-list", action="store_true", help="列出技能目录中的包")
     commands.add_argument("--hitl-status", action="store_true", help="查看待审批的 HITL 暂停")
+    commands.add_argument("--approve", metavar="ID", help="批准当前步骤并从检查点继续")
+    commands.add_argument("--reject", metavar="ID", help="拒绝当前步骤并停止该会话")
+    commands.add_argument("--takeover", metavar="ID", help="从标准输入读取人工答案并恢复失败步骤")
     parser.add_argument("--cache-report", action="store_true", help="输出本次运行的本地响应缓存统计")
     parser.add_argument("--cache-responses", action="store_true", help="允许本进程复用完全相同的模型响应")
     parser.add_argument("--eval-pipeline", action="store_true", help="通过配置的模型运行评测集，会产生 API 费用")
@@ -142,6 +146,8 @@ def _run(app: Jig, prompt: str) -> int:
         raise CommandError("执行失败，请检查模型配置及网络连接") from exc
     failed = result.status not in {"completed", "mock"}
     print(result.summary, file=sys.stderr if failed else sys.stdout)
+    if result.status == "pending":
+        print(f"session_id={result.session_id}", file=sys.stderr)
     return int(failed)
 
 
@@ -196,14 +202,22 @@ def _dispatch(args: argparse.Namespace) -> int:
         _serve(args.server_async, args.skill_dir)
         return 0
     if args.hitl_status:
-        from ..orchestrator.sop_runner import SOPRunner
-
-        pending = SOPRunner().hitl_status()
+        pending = Jig(skills_dir=args.skill_dir, **runtime_options()).pending()
         for sid, node in pending.items():
             print(f"{sid}: {node}")
         if not pending:
             print("无待审批的 HITL 暂停")
         return 0
+
+    if args.approve or args.reject or args.takeover:
+        app = Jig(skills_dir=args.skill_dir, **runtime_options())
+        try:
+            result = app.decide(args.approve or args.reject or args.takeover,
+                                approve=not args.reject, answer=sys.stdin.read(102401) if args.takeover else None)
+        except (KeyError, RuntimeError, ValueError):
+            raise CommandError("找不到待处理步骤，或当前运行配置与检查点不一致") from None
+        print(result.summary)
+        return int(result.status not in {"completed", "mock", "rejected"})
 
     if args.market_install is not None or args.market_list:
         from ..contrib.plugin_market import PluginMarket
@@ -223,7 +237,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     directory = _skill_path(args.skill_dir)
     if args.chat or args.run is not None:
-        app = Jig(skills_dir=str(directory), cache_responses=args.cache_responses)
+        app = Jig(skills_dir=str(directory), cache_responses=args.cache_responses, **runtime_options())
         try:
             if args.run is not None:
                 return _run(app, args.run.strip())

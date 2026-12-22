@@ -25,13 +25,18 @@ nav:
   - Usage:
     - CLI: guides/cli-reference.md
     - Python API: guides/api-reference.md
+    - Recovery and approvals: guides/recovery.md
+    - Memory and drift: guides/memory.md
+    - MCP and A2A: guides/protocols.md
+    - Concurrent graphs: guides/graph.md
     - DeepSeek: awesome-deepseek/agent-guide.md
     - Building Agents: guides/building-agents.md
     - Best Practices: guides/best-practices.md
     - FAQ: guides/faq.md
   - 中文:
     - 项目简述: project-overview.md
-    - 架构审计与未完成项: reports/architecture-audit-2026-12-22.md
+    - 0.7.0 联调验收: reports/integration-0.7.0.md
+    - 0.6.6 架构审计: reports/architecture-audit-2026-12-22.md
     - 用户指南: guides/user-guide.md
     - 接入 DeepSeek: awesome-deepseek/agent-guide.zh-CN.md
   - Architecture: architecture.md

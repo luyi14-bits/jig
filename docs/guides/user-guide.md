@@ -1,6 +1,8 @@
 # Jig 用户指南
 
-适用于 0.6.6 和 Python 3.10 及以上版本。
+适用于 0.7.0 和 Python 3.10 及以上版本。
+
+[本版联调结果](../reports/integration-0.7.0.md) · [失败恢复与审批](recovery.md) · [模型摘要和检索](memory.md) · [工具和远程角色](protocols.md) · [并发工作流](graph.md)
 
 ## 安装和验证
 

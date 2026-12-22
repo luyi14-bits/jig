@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional, Mapping
 from filelock import FileLock, Timeout
 
 from ..adapters.streaming import StreamEvent
@@ -28,6 +28,7 @@ from ..core.skill_registry import SkillRegistry
 from .circuit_breaker import CircuitBreaker, DriftDetector
 from .memory import MemoryManager
 from ..adapters.model_gateway import ModelGateway
+from ..adapters.tool_session import ToolSessionError
 from ..core.agent_runtime import AgentRuntime
 from ..core.config_manager import ConfigManager
 from ..adapters.cost_aware_router import CostAwareRouter, TokenBudget
@@ -37,6 +38,19 @@ from ..skill_paths import resolve_skills_dir
 from .loop_engine import QualityValidator
 
 logger = logging.getLogger(__name__)
+
+# One bounded fallback per failed step. Never inherit a replacement role's tools.
+RECOVERY_ROLES = {
+    "Luyi14-pm-mentor": "Luyi14-trinity-mentors",
+    "Luyi14-spec-pipeline": "Luyi14-pm-mentor",
+    "Luyi14-coding-ethics": "Luyi14-trinity-mentors",
+    "Luyi14-test-driven-development": "Luyi14-code-review",
+    "Luyi14-acceptance-testing": "Luyi14-code-review",
+}
+
+
+class _RetryExhausted(Exception):
+    """Only backend errors are eligible for automatic reassignment."""
 
 
 @dataclass
@@ -65,7 +79,8 @@ class SOPRunner:
                  skill_dir: str | None = None, default_model: str | None = None,
                  config: ConfigManager | None = None, gateway: ModelGateway | None = None,
                  breaker: CircuitBreaker | None = None, memory: MemoryManager | None = None,
-                 validators=None):
+                 validators=None, drift: DriftDetector | None = None,
+                 recovery: bool | Mapping[str, str] = False, tools=None, peer_routes=None):
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
         self._settings = settings
@@ -74,7 +89,11 @@ class SOPRunner:
         self._gateway = gateway if gateway is not None else ModelGateway(provider)
         self._provider = self._gateway.backend
         self._config = config
-        self._drift = DriftDetector()
+        self._drift = drift if drift is not None else DriftDetector()
+        self._recover = recovery is not False
+        self._roles = dict(RECOVERY_ROLES if recovery is True else recovery or {})
+        self._tools = tools
+        self._peer_routes = peer_routes if peer_routes is not None else {}
         self._default_model = default_model
         self._max_retries = max_retries
         self._checkpoint_dir = Path(checkpoint_dir or ".sop_checkpoints").resolve()
@@ -84,7 +103,8 @@ class SOPRunner:
                          if self._checkpoint_dir == Path(".sop_checkpoints").resolve()
                          else self._checkpoint_dir / "checkpoints.db")
         self._breaker = breaker or CircuitBreaker(failure_threshold=10, recovery_timeout=5)
-        self.memory = memory or MemoryManager()
+        self.memory = memory if memory is not None else MemoryManager()
+        self._scope = getattr(self.memory, "scope", None)
         self._cost_router = CostAwareRouter(
             budget=TokenBudget(session_budget=100_000, monthly_budget=10_000_000),
         )
@@ -95,6 +115,11 @@ class SOPRunner:
             registry.register_skill_dir(resolve_skills_dir(skill_dir))
             registry.load_all()
         self._skill_registry = registry
+
+    def validate_timed_node(self, skill_ref: str) -> None:
+        """A timed-out call can keep running. It must have no external operations."""
+        if skill_ref in self._peer_routes or (self._tools and self._tools.bound(skill_ref)):
+            raise ValueError("Timed nodes cannot invoke tools or external peers")
 
     def run(self, sop: SOPNode, context: Dict[str, Any], session_id: Optional[str] = None) -> HandoverPackage:
         """Run the same state machine as arun and run_stream."""
@@ -171,6 +196,10 @@ class SOPRunner:
         completed = list(cp.completed_nodes) if cp else []
         if cp:
             saved = cp.context
+            if saved.get("_scope") != self._scope:
+                raise ValueError("Checkpoint belongs to a different memory scope")
+            if saved.get("_offline", self._provider is None) != (self._provider is None):
+                raise ValueError("Resume with the original model connection mode")
             if (saved.get("_plan", plan) != plan or not 0 <= start <= len(steps)
                     or completed != [node.name for node in steps[:start] if not node.sub_steps]):
                 raise ValueError("Checkpoint does not match this SOP")
@@ -179,7 +208,8 @@ class SOPRunner:
             context.pop("_plan", None)
         else:
             # Approval and plan metadata only come from our checkpoint store.
-            context.pop("_approval", None)
+            for key in ("_approval", "_answer", "_takeover", "_reassignments", "_scope", "_offline", "_effect"):
+                context.pop(key, None)
             context.pop("_plan", None)
             context.pop("_mock", None)
         context["_session_id"] = sid
@@ -187,9 +217,12 @@ class SOPRunner:
 
         def checkpoint(index: int):
             state = {k: v for k, v in context.items()
-                     if not k.startswith("_") or k in {"_prev_summary", "_approval", "_mock"}
+                     if not k.startswith("_") or k in {"_prev_summary", "_approval", "_mock",
+                                                      "_takeover", "_reassignments", "_effect"}
                      or k.startswith("_node_output_")}
             state["_plan"] = plan
+            state["_scope"] = self._scope
+            state["_offline"] = self._provider is None
             self._save_checkpoint(SOPCheckpoint(sid, index, list(completed), state, timestamp=time.time()))
 
         def terminal(decision, summary, confidence=0.0, **details):
@@ -197,19 +230,40 @@ class SOPRunner:
                 source_agent="SOPRunner", target_agent="", summary=summary,
                 decisions=[decision], confidence=confidence,
                 artifacts={"session_id": sid, "completed_steps": list(completed),
-                           "mock": context.get("_mock", False), **details},
+                           "mock": context.get("_mock", False),
+                           "reassignments": dict(context.get("_reassignments", {})), **details},
             )
 
         for idx in range(start, len(steps)):
             node = steps[idx]
-            if node.requires_approval:
+            answer = None
+            def before_effect():
+                # Persist intent before the first call. A restart must not replay
+                # an operation that was accepted but lost its acknowledgement.
+                if "_effect" not in context:
+                    context["_effect"] = node.name
+                    checkpoint(idx)
+
+            def hand_to_operator():
+                context["_takeover"] = node.name
+                context["_approval"] = {"node": node.name, "state": "pending"}
+                checkpoint(idx)
+                reason = "外部操作结果待核对，请提供人工结果或拒绝" if context.get("_effect") else "等待人工接管"
+                return terminal("HITL_PENDING", f"{reason}: {node.name}", pending_node=node.name,
+                                hitl=True, takeover=True, external_uncertain=bool(context.get("_effect")))
+
+            takeover = context.get("_takeover") == node.name
+            if context.get("_effect") and not context.get("_approval"):
+                yield hand_to_operator()
+                return
+            if node.requires_approval or takeover:
                 approval = context.pop("_approval", {})
                 if approval.get("node") != node.name or approval.get("state") == "pending":
                     if not approval:
                         context["_approval"] = {"node": node.name, "state": "pending"}
                         checkpoint(idx)
                     yield terminal("HITL_PENDING", f"HITL 暂停: {node.name}",
-                                   pending_node=node.name, hitl=True)
+                                   pending_node=node.name, hitl=True, takeover=takeover)
                     return
                 if approval.get("state") == "rejected":
                     self._cleanup_checkpoint(sid)
@@ -217,24 +271,57 @@ class SOPRunner:
                     return
                 if approval.get("state") != "approved" or not self._consume_approval(sid, node.name, idx):
                     raise ValueError("SOP approval is missing or already consumed")
+                if takeover:
+                    context.pop("_takeover", None)
+                    answer = context.pop("_answer", None)
 
             if node.sub_steps:
                 checkpoint(idx + 1)
                 continue
-            result = self._execute_with_retry(node, context, previous, sid, idx)
+            if answer is not None:
+                result = HandoverPackage(source_agent="human", target_agent=node.skill_ref or "",
+                                         summary=answer, decisions=["HUMAN_TAKEOVER"])
+                context.setdefault("_reassignments", {})[node.name] = "human"
+            else:
+                try:
+                    result = self._execute_with_retry(node, context, previous, sid, idx, before_effect=before_effect)
+                except _RetryExhausted:
+                    result = None
+                    if self._recover:
+                        alternate = self._roles.get(node.skill_ref)
+                        if (alternate and alternate != node.skill_ref
+                                and self._skill_registry.get(alternate) is not None):
+                            fallback = node.model_copy(update={"skill_ref": alternate, "max_retries": 0})
+                            try:
+                                result = self._execute_with_retry(
+                                    fallback, context, previous, sid, idx, original=node.skill_ref)
+                            except _RetryExhausted:
+                                pass
+                            if result is not None:
+                                context.setdefault("_reassignments", {})[node.name] = alternate
+                        if result is None:
+                            yield hand_to_operator()
+                            return
             if result is None:
+                if context.get("_effect"):
+                    yield hand_to_operator()
+                    return
                 checkpoint(idx)
                 yield terminal("ESCALATED", f"管道在节点 {node.name} 失败", failed_at=node.name)
                 return
 
-            verdict = self._drift.check_handover(result.model_dump())
+            verdict = self._drift.check_handover(result.model_dump(), reference=context.get("user_request", ""))
             passed, _, _ = self._quality_validator.validate(
                 result.summary, {"node": node.name, "session": sid}
             )
             if not passed or (not result.artifacts.get("mock") and not verdict["passed"]):
+                if context.get("_effect") or answer is not None:
+                    yield hand_to_operator()
+                    return
                 checkpoint(idx)
                 yield terminal("VALIDATION_FAILED", f"节点 {node.name} 未通过交接校验", failed_at=node.name)
                 return
+            context.pop("_effect", None)
             previous = result
             completed.append(node.name)
             context[f"_node_output_{node.name}"] = result.summary
@@ -243,11 +330,14 @@ class SOPRunner:
                 context["_mock"] = True
             checkpoint(idx + 1)
             try:
-                self.memory.record_step(sid, result.source_agent, node.name, result.summary)
+                if not self.memory.read_only:
+                    self.memory.record_step(sid, result.source_agent, node.name, result.summary,
+                                            mock=bool(result.artifacts.get("mock")))
             except Exception:
                 logger.warning("Execution log unavailable for session %s", sid)
             yield StreamEvent("node_done", {"node": node.name, "idx": idx, "total": len(steps),
-                                            "summary": result.summary[:200], "session_id": sid})
+                                            "summary": result.summary[:200], "session_id": sid,
+                                            "agent": result.source_agent})
 
         self._cleanup_checkpoint(sid)
         total = sum(not step.sub_steps for step in steps)
@@ -257,7 +347,8 @@ class SOPRunner:
 
     def _execute_with_retry(self, node: SOPNode, context: Dict,
                             prev_handover: Optional[HandoverPackage],
-                            session_id: str, node_idx: int) -> Optional[HandoverPackage]:
+                            session_id: str, node_idx: int, *, original: str | None = None,
+                            before_effect=None) -> Optional[HandoverPackage]:
         skill_def = self._skill_registry.get(node.skill_ref or "")
         if not skill_def:
             logger.error("Skill 未找到: %s", node.skill_ref)
@@ -267,13 +358,20 @@ class SOPRunner:
         if prev_handover:
             agent.receive_handover(prev_handover)
         task = self._build_task(node, context, prev_handover)
+        if original:
+            task += f"\n\n[代办环节] 请完成 {original} 的任务：{node.description or node.name}"
         retries = max(0, min(self._max_retries, node.max_retries))
         runtime = getattr(agent, "runtime", None) or AgentRuntime(name=agent.skill_name)
 
+        terminal_error = False
+
         def execute(state):
+            nonlocal terminal_error
             try:
-                return self._call_agent(agent, task, int(state.get("model") == "pro"))
+                return self._call_agent(agent, task, int(state.get("model") == "pro"),
+                                        allow_tools=original is None, before_effect=before_effect)
             except AgentExecutionError:
+                terminal_error = True
                 raise
             except Exception as exc:
                 # Runtime lessons and checkpoints must never capture raw provider messages.
@@ -283,13 +381,21 @@ class SOPRunner:
                               max_retries=retries, terminal_errors=(AgentExecutionError,))
         if not outcome.success:
             logger.warning("节点 %s 执行失败，尝试次数 %d", node.name, outcome.retries)
-            return None
+            if terminal_error:
+                return None
+            raise _RetryExhausted
         return outcome.output
 
     def _build_task(self, node: SOPNode, context: Dict,
                     prev_handover: Optional[HandoverPackage]) -> str:
         """构造 Agent 的输入任务。"""
         task = context.get("user_request", "")
+
+        if self._provider is not None:
+            references = self.memory.retrieval_context(
+                node.skill_ref or "", task, session_id=context["_session_id"])
+            if references:
+                task += "\n\n" + references
 
         # 前置节点输出（优先内部 handover，其次图模式 context 传递）
         if prev_handover:
@@ -337,9 +443,26 @@ class SOPRunner:
                     agent.skill_name, tool_name, sorted(allowed_names),
                 )
 
-    def _call_agent(self, agent, task: str, escalate_level: int) -> HandoverPackage:
+    def _call_agent(self, agent, task: str, escalate_level: int, *, allow_tools=True, before_effect=None) -> HandoverPackage:
         """The offline demo is explicit. Configured provider failures are never simulated."""
         self._check_toolguard(agent)
+        peer = self._peer_routes.get(agent.skill_name) if allow_tools else None
+        if peer is not None:
+            if self._provider is None:
+                raise AgentExecutionError("Offline pipelines cannot dispatch to remote peers")
+            try:
+                if before_effect:
+                    before_effect()
+                text = peer(task)
+                if not isinstance(text, str) or not text.strip() or len(text) > 102400:
+                    raise ValueError("Invalid peer response")
+            except Exception:
+                # A disconnected peer could already have accepted work.
+                raise AgentExecutionError("Remote operation stopped without automatic replay") from None
+            return agent.prepare_handover(
+                target=agent.skill_name, summary=text, artifacts={"external": True},
+                decisions=["EXTERNAL_HANDOFF"], confidence=0.85,
+            )
         if self._provider is None:
             return agent.prepare_handover(
                 target=agent.skill_name, summary=f"[Mock] {agent.skill_name} 离线演示（未配置 API Key）",
@@ -362,10 +485,13 @@ class SOPRunner:
             model_name = getattr(self._provider, "model_name", None) or model_name
         temperature = self._settings.pro_temperature if grade == "pro" else self._settings.flash_temperature
         try:
+            session = self._tools.session(agent.config, before_effect=before_effect) if allow_tools and self._tools else None
             response = self._gateway.chat(agent.skill_name, agent.config.role_preset, task,
-                                          temperature=temperature, model=model_name)
+                                          temperature=temperature, model=model_name, tool_session=session)
             if response is None:
                 raise ValueError("Empty model response")
+        except ToolSessionError:
+            raise AgentExecutionError("工具操作已停止，不会自动重复执行") from None
         except Exception:
             self._breaker.record_failure()
             raise
@@ -427,18 +553,26 @@ class SOPRunner:
 
     def _consume_approval(self, session_id: str, node: str, index: int) -> bool:
         with self._store() as store:
-            return store.consume_approval(session_id, node, index)
+            return store.consume_approval(session_id, node, index, scope=self._scope)
 
-    def approve(self, session_id: str) -> Optional[str]:
+    def approve(self, session_id: str, *, answer: str | None = None) -> Optional[str]:
         """Approve exactly one pending node for the next resume."""
         with self._store() as store:
-            return store.decide(session_id, "approved")
+            return store.decide(session_id, "approved", scope=self._scope, answer=answer)
 
     def reject(self, session_id: str) -> Optional[str]:
         """Reject the node and stop its dependent steps on resume."""
         with self._store() as store:
-            return store.decide(session_id, "rejected")
+            return store.decide(session_id, "rejected", scope=self._scope)
+
+    def saved_plan(self, session_id: str) -> SOPNode:
+        cp = self._load_checkpoint(session_id)
+        if not cp or cp.context.get("_scope") != self._scope or not cp.context.get("_plan"):
+            raise KeyError("No matching checkpoint")
+        if cp.context.get("_offline", self._provider is None) != (self._provider is None):
+            raise ValueError("Resume with the original model connection mode")
+        return SOPNode.model_validate_json(cp.context["_plan"])
 
     def hitl_status(self) -> Dict[str, str]:
         with self._store() as store:
-            return store.pending_approvals()
+            return store.pending_approvals(scope=self._scope)

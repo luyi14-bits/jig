@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use serde_json::{json, Value};
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
-use tauri::{AppHandle, Manager, State};
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{oneshot, Mutex},
+    time::timeout,
+};
 
 #[derive(Default)]
 enum Credential {
@@ -25,6 +30,9 @@ impl Credential {
 // Serialize edits and executions to avoid overlapping config writes or key switches.
 #[derive(Default)]
 struct Session(Mutex<Credential>);
+
+#[derive(Default)]
+struct Control(Mutex<Option<oneshot::Sender<()>>>);
 
 fn interpreter() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("JIG_PYTHON") {
@@ -58,7 +66,17 @@ fn interpreter() -> Result<PathBuf, String> {
 }
 
 async fn bridge(app: &AppHandle, request: Value) -> Result<Value, String> {
-    let workdir = app.path().app_local_data_dir().map_err(|_| "找不到应用数据目录。")?;
+    exchange(app, request, None).await
+}
+
+async fn exchange(app: &AppHandle, request: Value, progress: Option<Channel<Value>>) -> Result<Value, String> {
+    let workdir = match env::var_os("JIG_DESKTOP_DATA_DIR") {
+        Some(value) => PathBuf::from(value),
+        None => app.path().app_local_data_dir().map_err(|_| "找不到应用数据目录。")?,
+    };
+    if !workdir.is_absolute() {
+        return Err("JIG_DESKTOP_DATA_DIR 必须为绝对路径。".into());
+    }
     std::fs::create_dir_all(&workdir).map_err(|_| "无法创建应用数据目录。")?;
     let input = serde_json::to_vec(&request).map_err(|_| "无法编码请求。")?;
     if input.len() > 1024 * 1024 {
@@ -78,27 +96,61 @@ async fn bridge(app: &AppHandle, request: Value) -> Result<Value, String> {
     // Never interpolate user input in a command line or forward a Python traceback.
     let mut child = command.spawn().map_err(|_| "无法启动 Python，请检查 JIG_PYTHON。")?;
     let mut stdin = child.stdin.take().ok_or("无法打开引擎输入。")?;
-    let output = timeout(Duration::from_secs(300), async move {
-        stdin.write_all(&input).await?;
+    let stdout = child.stdout.take().ok_or("无法打开引擎输出。")?;
+    let exchange = async move {
+        stdin.write_all(&input).await.map_err(|_| "无法发送请求。")?;
         drop(stdin);
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| "引擎超时，已停止等待。任务可能已发出，请勿重复提交。")?
-    .map_err(|_| "引擎通信失败。")?;
+        let mut lines = BufReader::new(stdout.take(2 * 1024 * 1024 + 65536)).lines();
+        let mut response = Value::Null;
+        while let Some(line) = lines.next_line().await.map_err(|_| "引擎通信失败。")? {
+            let mut frame: Value = serde_json::from_str(&line).map_err(|_| "引擎返回了无效数据。")?;
+            if !response.is_null() {
+                return Err("引擎返回了重复结果。".to_string());
+            }
+            if frame["progress"].is_object() {
+                if let Some(channel) = &progress {
+                    channel.send(frame["progress"].take()).map_err(|_| "无法传递进度。")?;
+                }
+            } else {
+                response = frame;
+            }
+        }
+        let status = child.wait().await.map_err(|_| "引擎进程异常。")?;
+        if response.is_null() {
+            return Err("请确认 JIG_PYTHON 对应的环境已安装当前版本的 jig-toolguard。".into());
+        }
+        if !status.success() || response["ok"] != true {
+            return Err(response["error"].as_str().unwrap_or("引擎调用失败。").to_owned());
+        }
+        if !response["data"].is_object() {
+            return Err("引擎返回内容不完整。".into());
+        }
+        Ok(response["data"].take())
+    };
+    timeout(Duration::from_secs(300), exchange).await
+        .map_err(|_| "引擎超时，已停止等待。任务可能已发出，请勿重复提交。")?
+}
 
-    if output.stdout.len() > 2 * 1024 * 1024 {
-        return Err("引擎响应过大。".into());
+async fn task(app: &AppHandle, key: &Credential, mut request: Value, progress: Option<Channel<Value>>) -> Result<Value, String> {
+    request["mode"] = json!(key.mode());
+    if let Credential::Session(value) = key {
+        request["key"] = json!(value);
     }
-    let mut response: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "引擎未返回 JSON，请确认 JIG_PYTHON 对应的环境已安装当前版本的 jig-toolguard。")?;
-    if !output.status.success() || response["ok"] != true {
-        return Err(response["error"].as_str().unwrap_or("引擎调用失败。").to_owned());
-    }
-    if !response["data"].is_object() {
-        return Err("引擎返回内容不完整。".into());
-    }
-    Ok(response["data"].take())
+    let control = app.state::<Control>();
+    let (sender, receiver) = oneshot::channel();
+    *control.inner().0.lock().await = Some(sender);
+    let result = tokio::select! {
+        response = exchange(app, request, progress) => response,
+        _ = receiver => Err("已停止本地执行。已发送的请求无法撤回，请先核对状态。".into()),
+    };
+    control.inner().0.lock().await.take();
+    result
+}
+
+#[tauri::command]
+async fn stop_task(control: State<'_, Control>) -> Result<(), String> {
+    let sender = control.inner().0.lock().await.take().ok_or("没有正在运行的任务。")?;
+    sender.send(()).map_err(|_| "任务已结束。".into())
 }
 
 #[tauri::command]
@@ -114,13 +166,41 @@ async fn run_pipeline(
     app: AppHandle,
     state: State<'_, Session>,
     prompt: String,
+    approval_steps: Vec<String>,
+    on_progress: Channel<Value>,
 ) -> Result<Value, String> {
     let key = state.inner().0.try_lock().map_err(|_| "引擎忙，请稍后再试。")?;
-    let mut request = json!({"action": "run_pipeline", "mode": key.mode(), "prompt": prompt});
-    if let Credential::Session(value) = &*key {
-        request["key"] = json!(value);
-    }
-    bridge(&app, request).await
+    task(&app, &key, json!({"action": "run_pipeline", "prompt": prompt,
+          "stream": true, "approval_steps": approval_steps}), Some(on_progress)).await
+}
+
+#[tauri::command]
+async fn decide_pending(
+    app: AppHandle,
+    state: State<'_, Session>,
+    session_id: String,
+    approve: bool,
+    answer: Option<String>,
+) -> Result<Value, String> {
+    let key = state.inner().0.try_lock().map_err(|_| "引擎忙，请稍后再试。")?;
+    task(&app, &key, json!({"action": "decide_pending", "session_id": session_id,
+          "approve": approve, "answer": answer}), None).await
+}
+
+#[tauri::command]
+async fn mcp_request(
+    app: AppHandle,
+    state: State<'_, Session>,
+    name: String,
+    origin: String,
+    token: Option<String>,
+    tool: Option<String>,
+    arguments: Option<Value>,
+) -> Result<Value, String> {
+    // The model credential is never included in an MCP operation.
+    let _guard = state.inner().0.try_lock().map_err(|_| "引擎忙，请稍后再试。")?;
+    bridge(&app, json!({"action": "mcp_request", "name": name, "origin": origin,
+                        "token": token, "tool": tool, "arguments": arguments})).await
 }
 
 #[tauri::command]
@@ -181,8 +261,10 @@ async fn remove_mcp_server(
 pub fn run() {
     tauri::Builder::default()
         .manage(Session::default())
+        .manage(Control::default())
         .invoke_handler(tauri::generate_handler![
-            list_skills, run_pipeline, set_key_mode, clear_saved_key, add_mcp_server, remove_mcp_server
+            list_skills, run_pipeline, stop_task, decide_pending, mcp_request,
+            set_key_mode, clear_saved_key, add_mcp_server, remove_mcp_server
         ])
         .run(tauri::generate_context!())
         .expect("启动 Jig 桌面应用失败");

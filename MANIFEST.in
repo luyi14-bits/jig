@@ -1,3 +1,3 @@
-include scripts/audit_modules.py scripts/auto_test.py run.py
+include scripts/audit_modules.py scripts/auto_test.py scripts/verify_local_pipeline.py run.py
 recursive-include examples *.py *.md
 include desktop/src/App.tsx desktop/src-tauri/src/lib.rs

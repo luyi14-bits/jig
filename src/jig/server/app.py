@@ -15,10 +15,8 @@ from .. import __version__
 from ..adapters.mcp_protocol import MCPServer
 from ..adapters.metrics import get_collector
 from ..adapters.streaming import StreamEvent
-from ..core.skill_registry import SkillRegistry
 from ..orchestrator.dispatcher import Dispatcher
-from ..orchestrator.sop_runner import SOPRunner
-from ..skill_paths import resolve_skills_dir
+from ..runtime import protect_scoped_service, runtime_options
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +28,14 @@ except ImportError:
 else:
     from pydantic import BaseModel, ConfigDict, Field, model_validator
     import json
+    from .protocols import mount_protocols
 
     app = FastAPI(title="Jig Agent Firewall API", version=__version__)
+    protect_scoped_service(app)
+
+    def _dispatcher() -> Dispatcher:
+        configured = getattr(app.state, "dispatcher", None)
+        return configured if configured is not None else Dispatcher(**runtime_options())
 
     class ExecuteRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -68,9 +72,11 @@ else:
             _sessions[sid] = StatusResponse(session_id=sid, status="running")
         start = time.monotonic()
         try:
-            dispatch = Dispatcher().dispatch(request.prompt, include_repo=False, context=request.context, session_id=sid)
+            dispatch = _dispatcher().dispatch(request.prompt, include_repo=False, context=request.context, session_id=sid)
             result = StatusResponse(session_id=sid, status=dispatch.status,
-                                    result={"summary": dispatch.summary, "session": sid})
+                                    result={"summary": dispatch.summary, "session": sid,
+                                            "completed_steps": dispatch.completed_steps,
+                                            "reassignments": dispatch.reassignments, "takeover": dispatch.takeover})
         except Exception as exc:
             logger.error("Execution failed (%s): %s", sid, type(exc).__name__)
             result = StatusResponse(session_id=sid, status="failed", result={"error": "Execution failed"})
@@ -94,7 +100,7 @@ else:
 
         def events():
             try:
-                yield from Dispatcher().handle_stream(request.prompt, context=request.context)
+                yield from _dispatcher().handle_stream(request.prompt, context=request.context)
             except Exception as exc:
                 logger.error("Stream failed: %s", type(exc).__name__)
                 yield str(StreamEvent("error", {"error": "Execution failed"}))
@@ -103,10 +109,10 @@ else:
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     def _mcp_server():
-        registry = SkillRegistry()
-        registry.register_skill_dir(resolve_skills_dir())
-        registry.load_all()
-        return MCPServer(registry)
+        dispatcher = _dispatcher()
+        return MCPServer(dispatcher.registry, runner_factory=dispatcher.create_runner)
+
+    mount_protocols(app, server_factory=_mcp_server)
 
     @app.get("/mcp/tools")
     def list_mcp_tools():
@@ -181,11 +187,42 @@ else:
     def metrics():
         return PlainTextResponse(get_collector().metrics_text())
 
-    def _decide(session_id: str, authorization: str | None, approved: bool):
+    def _authorize_decision(authorization: str | None):
         token = os.getenv("JIG_APPROVAL_TOKEN")
         if not token or not secrets.compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
             raise HTTPException(403, "Approval access denied")
-        runner = SOPRunner()
+
+    class DecisionRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        session_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+        approve: bool = Field(strict=True)
+        answer: str | None = Field(default=None, max_length=102400)
+
+    @app.get("/pending")
+    def pending(authorization: str | None = Header(None)):
+        _authorize_decision(authorization)
+        return _dispatcher().create_runner().hitl_status()
+
+    @app.post("/decision")
+    def decision(request: DecisionRequest, authorization: str | None = Header(None)) -> StatusResponse:
+        _authorize_decision(authorization)
+        try:
+            response = _dispatcher().decide(request.session_id, approve=request.approve, answer=request.answer)
+        except KeyError:
+            raise HTTPException(404, "No pending decision") from None
+        except (ValueError, RuntimeError):
+            raise HTTPException(409, "Decision or session configuration does not match") from None
+        result = StatusResponse(session_id=response.session_id, status=response.status,
+                                result={"summary": response.summary, "session": response.session_id,
+                                        "completed_steps": response.completed_steps,
+                                        "reassignments": response.reassignments, "takeover": response.takeover})
+        with _lock:
+            _sessions[response.session_id] = result
+        return result
+
+    def _decide(session_id: str, authorization: str | None, approved: bool):
+        _authorize_decision(authorization)
+        runner = _dispatcher().create_runner()
         node = runner.approve(session_id) if approved else runner.reject(session_id)
         if node is None:
             raise HTTPException(404, "No pending HITL session")

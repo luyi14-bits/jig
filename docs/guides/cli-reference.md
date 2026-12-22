@@ -11,6 +11,9 @@ Run `jig --help` for all options. You can also use `python -m jig.cli` in the en
 | `jig --chat` | Read prompts interactively. Use `exit`, `quit` or `q` to leave. |
 | `jig --run "Review checkout" --cache-report` | Append local request and hit counters for this run. |
 | `jig --chat --cache-responses --cache-report` | Enable in-memory response reuse for this session and print statistics on exit. |
+| `jig --approve ID` | Approve one step and continue its saved plan. |
+| `jig --reject ID` | Reject a step and stop the workflow. |
+| `jig --takeover ID` | Read an operator answer from standard input and resume an eligible failed step. |
 | `jig --hitl-status` | Show pending human approvals in the default local checkpoint store. |
 | `jig --market-list` | List packages in the local market directory. |
 | `jig --market-install PACKAGE` | Download a trusted wheel and import its validated `SKILL.md` definitions. |
@@ -60,4 +63,4 @@ Install the [server extra](installation.md) first. Both services bind to the loo
 | `jig --server` | `http://127.0.0.1:8000` | Includes `/execute`, `/status/{session_id}`, `/stream`, `/metrics` and `/health`. |
 | `jig --server-async` | `http://127.0.0.1:8001` | Offers `/execute` and `/health`. |
 
-Check each service’s `/docs` for its response schema. The compact service accepts only a nonblank `prompt` in the request body and returns `{"result": "..."}`. Configure the skill directory on the server.
+Check each service’s `/docs` for its response schema. The compact service accepts only a nonblank `prompt` in the request body and returns `{"result": "..."}`. If execution stops or is pending, the compact service also returns a status and session ID. Configure the skill directory on the server. See [deployment settings](recovery.md).

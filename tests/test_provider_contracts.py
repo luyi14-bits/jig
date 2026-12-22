@@ -193,3 +193,19 @@ def test_deepseek_named_tool_choice_handles_thinking_constraint(transport):
     provider.chat([], tool_choice="lookup")
     with pytest.raises(ValueError, match="thinking"):
         provider.chat([], tool_choice="required", thinking={"type": "enabled"})
+
+
+@pytest.mark.parametrize("fields", [{}, {"finish_reason": None}, {"finish_reason": ""}])
+def test_missing_finish_is_incomplete_and_never_cached(provider, transport, fields):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "partial"}, **fields}]})
+
+    transport(respond)
+    router = ModelRouter()
+    router.register("provider", provider)
+    for _ in range(2):
+        assert router.chat([]).finish_reason == "incomplete"
+    assert len(requests) == 2

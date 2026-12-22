@@ -2,13 +2,14 @@
   "name": "tree-sop-desktop",
   "private": true,
   "license": "SEE LICENSE IN ../LICENSE",
-  "version": "0.2.0",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:native": "node tests/native-smoke.cjs"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -43,8 +43,12 @@ def call(tmp_path, request, *, ok=True, skills=None):
     )
     assert result.returncode == (0 if ok else 1), result.stderr
     assert LEGACY_KEY.encode() not in result.stdout + result.stderr
-    data = json.loads(result.stdout.decode("utf-8"))
+    records = [json.loads(line) for line in result.stdout.split(b"\n") if line]
+    data = records.pop()
     assert data["ok"] is ok
+    if isinstance(request, dict) and request.get("stream") and ok:
+        return [frame["progress"] for frame in records], data["data"]
+    assert not records
     return data["data"] if ok else data["error"]
 
 
@@ -77,6 +81,71 @@ def test_ambient_and_saved_keys_do_not_enable_an_offline_request(tmp_path, monke
     monkeypatch.setattr(bridge.settings, "deepseek_api_key", "ambient-fixture")
     result = bridge.handle({"action": "run_pipeline", "prompt": "hello", "mode": "offline"}, cfg)
     assert result["status"] == "mock"
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_real_stream_and_cross_process_approval(tmp_path, approve):
+    events, result = call(tmp_path, {"action": "run_pipeline", "stream": True,
+                                    "approval_steps": ["coding"], "prompt": "验证逐步恢复"})
+    sid = result["session_id"]
+    assert result["status"] == "pending" and result["pending"] == {sid: "coding"}
+    assert [(e["node"], e["idx"], e["total"]) for e in events] == [
+        ("pm-analysis", 0, 4), ("spec-breakdown", 1, 4),
+    ]
+    assert all(e["session_id"] == sid and "summary" not in e for e in events)
+    assert call(tmp_path, {"action": "list_skills"})["pending"] == {sid: "coding"}
+    decision = {"action": "decide_pending", "session_id": sid, "approve": approve}
+    resumed = call(tmp_path, decision)
+    assert resumed["pending"] == {} and resumed["session_id"] == sid
+    assert resumed["status"] == ("mock" if approve else "rejected")
+    expected = ["pm-analysis", "spec-breakdown"] + (["coding", "acceptance"] if approve else [])
+    assert resumed["completed_steps"] == expected
+    assert "审批项" in call(tmp_path, decision, ok=False)
+
+
+def test_stream_rejects_truncated_execution():
+    class Interrupted:
+        def run_stream(self, prompt, *, include_repo):
+            assert not include_repo
+            yield 'event: node_done\ndata: {"node":"pm","idx":0,"total":2,"session_id":"s"}\n\n'
+
+    events = []
+    with pytest.raises(bridge.BridgeError, match="提前中断"):
+        bridge._stream(Interrupted(), "hello", events.append)
+    assert [event["node"] for event in events] == ["pm"]
+
+
+def test_mcp_uses_only_confirmed_saved_addresses_and_separate_credentials(tmp_path, monkeypatch):
+    from jig.adapters import protocol_http
+
+    config = ConfigManager(tmp_path / "config.json")
+    config.api_key = LEGACY_KEY
+    bridge.handle({"action": "add_mcp_server", "name": "fixture", "url": "https://example.invalid/mcp"}, config)
+    request = {"action": "mcp_request", "name": "fixture", "origin": "https://example.invalid"}
+    with pytest.raises(bridge.BridgeError, match="独立访问令牌"):
+        bridge.handle(request, config)
+    with pytest.raises(bridge.BridgeError, match="地址已更改"):
+        bridge.handle({**request, "origin": "https://changed.invalid", "token": SESSION_KEY}, config)
+    calls = []
+
+    class Client:
+        def __init__(self, url, token, timeout):
+            assert url == "https://example.invalid/mcp" and token == SESSION_KEY
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def call_tool(self, name, args):
+            calls.append((name, args))
+            return {"content": [{"type": "text", "text": SESSION_KEY}], "isError": True}
+
+    monkeypatch.setattr(protocol_http, "MCPHTTPClient", Client)
+    data = bridge.handle({**request, "token": SESSION_KEY, "tool": "demo", "arguments": {"n": 1}}, config)
+    assert calls == [("demo", {"n": 1})] and data["status"] == "failed"
+    assert SESSION_KEY not in str(data) and LEGACY_KEY not in str(data)
 
 
 @pytest.mark.parametrize(("mode", "key", "status"), [

@@ -2,11 +2,11 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
-[![Version 0.6.6](https://img.shields.io/badge/version-0.6.6-orange)](CHANGELOG.md)
+[![Version 0.7.0](https://img.shields.io/badge/version-0.7.0-orange)](CHANGELOG.md)
 
 Jig runs role-based AI workflows from Python, a terminal or a local HTTP service. The default workflow passes a request through product analysis, specification, implementation and acceptance review. Each stage receives the preceding output. The SDK returns the last answer and the workflow status.
 
-[架构审计与未完成项](docs/reports/architecture-audit-2026-12-22.md) · [中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
+[0.7.0 联调验收](docs/reports/integration-0.7.0.md) · [中文使用指南](docs/guides/user-guide.md) · [Python API](docs/guides/api-reference.md) · [CLI](docs/guides/cli-reference.md) · [Building an agent](docs/guides/building-agents.md)
 
 ## Quick start
 
@@ -35,12 +35,24 @@ print(app.run("Review a booking flow"))
 
 Pass `skills_dir` to Jig or set `JIG_SKILLS_DIR` to select a different skill directory. This replaces the default selection. To run a single role, follow the [standalone agent example](docs/guides/building-agents.md).
 
+## Connect the workflow
+
+| Need | Entry point |
+| --- | --- |
+| Recover from provider errors or pause before a step | [Reassignment, human takeover and approvals](docs/guides/recovery.md) |
+| Summarize completed steps, retrieve earlier notes and catch off-topic replies | [Scoped memory and semantic checks](docs/guides/memory.md) |
+| Use a tool during a model exchange or delegate one stage to a peer | [MCP and A2A over HTTP](docs/guides/protocols.md) |
+| Run independent branches concurrently or select a timeout fallback | [Graph execution](docs/guides/graph.md) |
+| Follow stage progress and resume a pending workflow on Windows | [Desktop setup and validation](desktop/README.md) |
+
+These features need explicit configuration. A normal installation never downloads model weights, enrolls an external service or starts sending earlier session history to a provider.
+
 ## Execution and safety
 
 - Synchronous, asynchronous and streaming SOPs use one execution path. SQLite checkpoints preserve completed stages and the preceding answer across restarts.
 - A node with `requires_approval=True` pauses before execution. Approve or reject the pending step and resume the same plan. Rejection stops dependent steps. See the [approval API](docs/guides/api-reference.md).
-- Configured provider errors, incomplete responses and missing roles stop the pipeline. A retry never turns a provider failure into a simulated success.
-- ToolGuard checks role permissions and denylisted operations. Jig checks declared tools before a role runs. Integrations must also call the guard before executing external tools and honor a denial. See [ToolGuard's scope](docs/agent-firewall.md).
+- Exhausted provider errors stop or pause the pipeline. Incomplete answers and missing roles cannot complete a step. A retry never turns a provider failure into a simulated success.
+- ToolGuard checks role permissions and denylisted operations. Jig checks declared tools before a role runs. Bound model tools are checked again before execution. Custom integrations must also enforce the guard. See [ToolGuard's scope](docs/agent-firewall.md).
 - DeepSeek and OpenAI-compatible Chat Completions providers support synchronous and streaming requests. Use only trusted provider URLs and skill bundles.
 
 ## Local service
@@ -50,17 +62,20 @@ python -m pip install -e ".[server]"
 jig --server
 ```
 
-The main service listens on 127.0.0.1:8000. See [the local API reference](http://127.0.0.1:8000/docs) while it is running. Keep this service on a trusted local machine. The execution and history endpoints do not provide multi-user access control.
+The main service listens on 127.0.0.1:8000. See [the local API reference](http://127.0.0.1:8000/docs) while it is running. Keep this service on a trusted local machine. Use one deployment and data directory per trusted principal. With a memory scope enabled, service requests require a deployment token.
 
 | Request | Result |
 | --- | --- |
 | POST /execute | Send a JSON object containing a prompt and optional context. Returns a session ID, status and summary. |
 | POST /stream | Same JSON body or the prompt query parameter. Returns `node_done` events and a single terminal event. |
 | GET /status/{session_id} | Look up a recent request in this process. |
+| POST /mcp | MCP Streamable HTTP for tool discovery and calls. |
+| GET /.well-known/agent-card.json and POST /a2a | Discover a peer and send a synchronous text message. |
+| GET /pending and POST /decision | List pending steps and resume with a single-use operator decision. |
 | GET /mcp/tools and POST /mcp/call | List skills or invoke one named skill with `arguments.prompt`. |
 | GET /health and GET /metrics | Check active sessions and aggregate request timings. |
 
-The approval endpoints require `JIG_APPROVAL_TOKEN` and a matching Bearer header. Local image tools are disabled by default. Set `JIG_IMAGE_ROOT` to enable local image descriptions for relative image paths under that directory. The lightweight service (`jig --server-async`) accepts only a prompt. Both services select skill directories on the server.
+See the [access settings](docs/guides/recovery.md) before enabling shared memory or protocol access. The approval endpoints require `JIG_APPROVAL_TOKEN` and a matching Bearer header. Local image tools are disabled by default. Set `JIG_IMAGE_ROOT` to enable local image descriptions for relative image paths under that directory. The lightweight service (`jig --server-async`) accepts only a prompt. Both services select skill directories on the server.
 
 ### 🤖 11 Preset Agents
 | Role | Skill | Function |

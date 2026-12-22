@@ -7,9 +7,14 @@ Supports interrupt/resume from any completed node.
 from __future__ import annotations
 import json
 import sqlite3
+import time
+from threading import Lock
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+_initialization = Lock()
 
 
 class SQLiteCheckpointStore:
@@ -18,11 +23,24 @@ class SQLiteCheckpointStore:
     def __init__(self, db_path: str = ".sop_checkpoints.db"):
         self._db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
-        self._connect()
+        # Simultaneous first opens can conflict while upgrading the journal.
+        # Keep retries confined to schema setup, before any task executes.
+        with _initialization:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    self._connect()
+                    break
+                except sqlite3.OperationalError as exc:
+                    self.close()
+                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
 
     def _connect(self) -> None:
         self._conn = sqlite3.connect(str(self._db_path))
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        if self._conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS checkpoints (
@@ -49,15 +67,17 @@ class SQLiteCheckpointStore:
         """)
         self._conn.commit()
 
-    def pending_approvals(self) -> Dict[str, str]:
+    def pending_approvals(self, *, scope: str | None = None) -> Dict[str, str]:
         """Only report checkpoints that still need a decision."""
         rows = self._conn.execute(
             "SELECT session_id, json_extract(context, '$._approval.node') FROM checkpoints "
-            "WHERE json_extract(context, '$._approval.state') = 'pending'"
+            "WHERE json_extract(context, '$._approval.state') = 'pending' "
+            "AND json_extract(context, '$._scope') IS ?", (scope,)
         )
         return dict(rows)
 
-    def decide(self, session_id: str, decision: str) -> Optional[str]:
+    def decide(self, session_id: str, decision: str, *, scope: str | None = None,
+               answer: str | None = None) -> Optional[str]:
         """Atomically record the first decision, including across processes."""
         if decision not in {"approved", "rejected"}:
             raise ValueError("Invalid approval decision")
@@ -65,22 +85,31 @@ class SQLiteCheckpointStore:
             self._conn.execute("BEGIN IMMEDIATE")
             saved = self.load(session_id)
             approval = saved["context"].get("_approval") if saved else None
-            if not approval or approval.get("state") != "pending":
+            if (not approval or approval.get("state") != "pending"
+                    or saved["context"].get("_scope") != scope):
                 return None
+            if decision == "approved" and saved["context"].get("_effect") and answer is None:
+                raise ValueError("Check the external result, then supply a human answer or reject")
+            if answer is not None:
+                if (decision != "approved" or not saved["context"].get("_takeover")
+                        or not isinstance(answer, str) or not answer.strip() or len(answer) > 102400):
+                    raise ValueError("A human answer is only valid for a failed step awaiting takeover")
+                saved["context"]["_answer"] = answer.strip()
             approval["state"] = decision
             self.save(session_id, saved)
             return approval["node"]
 
-    def consume_approval(self, session_id: str, node: str, index: int) -> bool:
+    def consume_approval(self, session_id: str, node: str, index: int, *, scope: str | None = None) -> bool:
         """Claim the approval once, before invoking the provider."""
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             saved = self.load(session_id)
-            if not saved or saved["current_node_idx"] != index:
+            if not saved or saved["current_node_idx"] != index or saved["context"].get("_scope") != scope:
                 return False
             if saved["context"].get("_approval") != {"node": node, "state": "approved"}:
                 return False
             del saved["context"]["_approval"]
+            saved["context"].pop("_answer", None)
             self.save(session_id, saved)
             return True
 

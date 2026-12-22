@@ -23,6 +23,7 @@ class ModelResponse:
     finish_reason: str = "stop"
     cache_hit: bool = False
     tool_calls: Optional[List[Dict]] = None
+    reasoning_content: Optional[str] = None
 
 
 @dataclass
@@ -62,7 +63,11 @@ class BaseModelProvider(abc.ABC):
 class _ChatCompletionsProvider(BaseModelProvider):
     """Shared transport and response contract for Chat Completions endpoints."""
 
-    def __init__(self, api_key: str, model: str, base_url: str):
+    def __init__(self, api_key: str, model: str, base_url: str, *, timeout: float = 60):
+        import math
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Model timeout must be finite and positive")
+        self._timeout = timeout
         self._api_key = api_key
         self._model = model
         self._base_url = base_url.rstrip("/")
@@ -116,7 +121,7 @@ class _ChatCompletionsProvider(BaseModelProvider):
         import httpx
 
         payload = self._payload(messages, kwargs)
-        with httpx.Client(timeout=60) as client:
+        with httpx.Client(timeout=self._timeout) as client:
             resp = client.post(f"{self._base_url}/chat/completions", json=payload, headers=self._headers())
         if resp.status_code != 200:
             raise RuntimeError(f"Chat Completions API error: HTTP {resp.status_code}")
@@ -132,8 +137,9 @@ class _ChatCompletionsProvider(BaseModelProvider):
             content=self._content(message),
             model=data.get("model") or payload["model"],
             usage=data.get("usage") or {},
-            finish_reason=choice.get("finish_reason") or "stop",
+            finish_reason=choice.get("finish_reason") or "incomplete",
             tool_calls=message.get("tool_calls"),
+            reasoning_content=message.get("reasoning_content"),
         )
 
     async def chat_stream(self, messages: List[Dict], **kwargs) -> AsyncIterator[StreamChunk]:
@@ -200,8 +206,9 @@ class DeepSeekProvider(_ChatCompletionsProvider):
 class OpenAIProvider(_ChatCompletionsProvider):
     """OpenAI 兼容 API 提供者（可对接任何 OpenAI 兼容服务）。"""
 
-    def __init__(self, api_key: str = "", model: str = "gpt-4o", base_url: str = "https://api.openai.com/v1"):
-        super().__init__(api_key, model, base_url)
+    def __init__(self, api_key: str = "", model: str = "gpt-4o", base_url: str = "https://api.openai.com/v1",
+                 *, timeout: float = 60):
+        super().__init__(api_key, model, base_url, timeout=timeout)
 
 
 class ModelRouter:

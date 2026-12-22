@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jig-toolguard"
-version = "0.6.6"
+version = "0.7.0"
 description = "Agent framework with pre-execution safety gates — ToolGuard. DeepSeek-optimized, multi-model, graph orchestration."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -25,6 +25,7 @@ dependencies = [
     "pyyaml>=6.0",
     "httpx>=0.25,<1",
     "filelock>=3.13",
+    "jsonschema>=4.20",
 ]
 
 [project.scripts]
@@ -32,7 +33,13 @@ jig = "jig.cli.main:main"
 
 [project.optional-dependencies]
 server = ["fastapi>=0.110", "uvicorn>=0.23"]
-test = ["pytest>=8", "pytest-asyncio>=0.25", "fastapi>=0.110"]
+test = ["pytest>=8", "pytest-asyncio>=0.25", "fastapi>=0.110", "uvicorn>=0.23"]
+semantic = [
+    "onnxruntime==1.20.1; sys_platform == 'win32' and python_version < '3.13'",
+    "onnxruntime>=1.17; sys_platform != 'win32' or python_version >= '3.13'",
+    "tokenizers>=0.15", "numpy>=1.24",
+]
+interop = ["mcp>=1.23,<2", "a2a-sdk>=1,<2"]
 
 [project.urls]
 Homepage = "https://github.com/luyi14-bits/jig"

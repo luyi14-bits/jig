@@ -1,7 +1,4 @@
-"""Local skill discovery and invocation for Jig HTTP clients.
-
-The HTTP wrapper does not implement a full MCP transport.
-"""
+"""Shared skill discovery and invocation for local, REST and protocol callers."""
 
 from __future__ import annotations
 
@@ -15,7 +12,7 @@ logger = logging.getLogger(__name__)
 class MCPServer:
     """MCP Server — 让 Jig 的 Agent 作为工具被外部调用。"""
 
-    def __init__(self, registry, provider=None) -> None:
+    def __init__(self, registry, provider=None, *, runner_factory=None) -> None:
         """初始化 MCP Server。
 
         Args:
@@ -23,6 +20,7 @@ class MCPServer:
         """
         self._registry = registry
         self._provider = provider
+        self._runner_factory = runner_factory
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Describe only the skills in this registry."""
@@ -45,7 +43,8 @@ class MCPServer:
         prompt = arguments.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 102400:
             return {"error": "A non-empty prompt of at most 102400 characters is required", "status": "invalid"}
-        runner = SOPRunner(provider=self._provider, registry=self._registry)
+        runner = (self._runner_factory() if self._runner_factory is not None
+                  else SOPRunner(provider=self._provider, registry=self._registry))
         plan = skill.sop_definition or SOPNode(name=name, skill_ref=name)
         try:
             result = runner.run(plan, {"user_request": prompt})

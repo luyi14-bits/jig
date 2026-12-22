@@ -6,6 +6,7 @@ from threading import Lock
 
 from .cache_diagnostics import CacheDiagnosticPanel
 from .cache_engine import CacheEngine
+from .tool_session import ToolSessionError
 from .context import ContextPartitioner
 from .model_provider import BaseModelProvider, DeepSeekProvider, ModelRouter
 from ..settings import settings
@@ -31,7 +32,7 @@ class ModelGateway:
     def backend(self):
         return None if self.offline else self.router.get()
 
-    def chat(self, role: str, system: str, task: str, *, model: str, temperature: float):
+    def chat(self, role: str, system: str, task: str, *, model: str, temperature: float, tool_session=None):
         if self.offline:
             raise RuntimeError("No provider configured")
         # Only the role preset is stable. User text and handoffs never enter the prefix.
@@ -45,10 +46,37 @@ class ModelGateway:
         messages.append_message({"role": "user", "content": task})
         hit = False
         try:
-            response = self.router.chat(messages.build_api_messages(), use_cache=self.cache_responses,
-                                        temperature=temperature, model=model)
+            history = messages.build_api_messages()
+            options = {"temperature": temperature, "model": model}
+            if tool_session is not None:
+                options["tools"] = tool_session.schemas
+            response = self.router.chat(history, use_cache=self.cache_responses, **options)
             hit = bool(getattr(response, "cache_hit", False))
-            return response
+            if tool_session is None or not getattr(response, "tool_calls", None):
+                return response
+            # Once an operation is requested, an interrupted continuation must never
+            # trigger an automatic retry of the original model/tool exchange.
+            try:
+                used = 0
+                for _ in range(4):
+                    if response.finish_reason != "tool_calls":
+                        raise ToolSessionError("Incomplete tool request")
+                    usage = getattr(response, "usage", {}) or {}
+                    used += int(usage.get("total_tokens") or 0)
+                    message = {"role": "assistant", "content": response.content or "",
+                               "tool_calls": response.tool_calls}
+                    if getattr(response, "reasoning_content", None):
+                        message["reasoning_content"] = response.reasoning_content
+                    history.append(message)
+                    history.extend(tool_session.run(response.tool_calls))
+                    response = self.router.chat(history, use_cache=False, **options)
+                    if not getattr(response, "tool_calls", None):
+                        response.usage = dict(getattr(response, "usage", {}) or {})
+                        response.usage["total_tokens"] = used + int(response.usage.get("total_tokens") or 0)
+                        return response
+                raise ToolSessionError("Tool round limit exceeded")
+            except Exception:
+                raise ToolSessionError("Model tool exchange stopped") from None
         finally:
             with self._lock:
                 if hit:

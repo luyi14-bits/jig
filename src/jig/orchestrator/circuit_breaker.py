@@ -11,6 +11,8 @@ import logging
 from enum import Enum
 from typing import Any, Dict, Optional
 
+from .semantic import Embedder, HashEmbedder, cosine, unit_vector
+
 logger = logging.getLogger(__name__)
 
 
@@ -103,10 +105,18 @@ class DriftDetector:
 
     REQUIRED_FIELDS = {"summary", "confidence", "source_agent", "target_agent"}
 
-    def __init__(self, confidence_threshold: float = 0.8) -> None:
+    def __init__(self, confidence_threshold: float = 0.8, *,
+                 semantic_threshold: float | None = None,
+                 embedder: Embedder | None = None) -> None:
+        if not 0 <= confidence_threshold <= 1:
+            raise ValueError("confidence_threshold must be between zero and one")
+        if semantic_threshold is not None and not 0 <= semantic_threshold <= 1:
+            raise ValueError("semantic_threshold must be between zero and one")
         self._threshold = confidence_threshold
+        self.semantic_threshold = semantic_threshold
+        self._embedder = embedder if embedder is not None else HashEmbedder()
 
-    def check_handover(self, handover: Dict[str, Any]) -> Dict[str, Any]:
+    def check_handover(self, handover: Dict[str, Any], *, reference: str = "") -> Dict[str, Any]:
         """校验 HandoverPackage。
 
         Args:
@@ -123,16 +133,30 @@ class DriftDetector:
             issues.append(f"缺少字段: {', '.join(sorted(missing))}")
 
         # 类型检查
-        if not isinstance(handover.get("summary", ""), str):
-            issues.append("summary 必须是字符串")
+        summary = handover.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            issues.append("summary 必须是非空字符串")
         confidence = handover.get("confidence", 1.0)
-        if not isinstance(confidence, (int, float)):
-            issues.append("confidence 必须是数字")
+        if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+            issues.append("confidence 必须是 0 至 1 之间的数字")
         elif confidence < self._threshold:
             issues.append(f"置信度过低: {confidence} < {self._threshold}")
 
+        similarity = None
+        if self.semantic_threshold is not None and not issues:
+            try:
+                expected = unit_vector(self._embedder, reference[:4096])
+                actual = unit_vector(self._embedder, summary[:4096])
+                similarity = cosine(expected, actual)
+            except Exception:
+                # Never silently lower an explicitly requested quality gate.
+                issues.append("无法计算语义一致性")
+            else:
+                if similarity < self.semantic_threshold:
+                    issues.append("语义相似度低于阈值")
         return {
             "passed": len(issues) == 0,
             "issues": issues,
             "confidence": confidence,
+            "semantic_similarity": similarity,
         }

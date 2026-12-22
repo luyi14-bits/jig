@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.7.0] - 2026-12-22
+
+- 增加角色改派、人工接管、保存的工作流审批恢复和外部操作中断保护。为 SDK、CLI 和服务增加显式配置入口。
+- 增加分区记忆、自动模型摘要、ONNX 向量召回和交接相似度检查。修复并行任务首次创建 SQLite 数据库的失败。
+- 接入 MCP Streamable HTTP 工具与 A2A 1.0 同步文本消息。工具参数和权限在调用前检查。DAG 支持可选并发与超时分支。
+- Windows 桌面可显示执行进度、停止请求、处理审批和操作已配置的 MCP 工具。详见[联调记录](docs/reports/integration-0.7.0.md)。
+
 ## [v0.6.6] - 2026-12-22
 
 - 统一 SDK、CLI、HTTP 与桌面桥接使用的四阶段计划。修复五阶段技能名，增加结构化返回、指定技能、条件图和本地缓存诊断接口。

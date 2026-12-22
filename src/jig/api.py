@@ -13,13 +13,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Mapping, Iterable, Callable
 
 from .adapters.model_provider import BaseModelProvider, DeepSeekProvider, ModelRouter
 from .adapters.external_agent import ExternalAgentAdapter
 from .core.config_manager import ConfigManager
 from .core.skill_def import SOPNode, HandoverPackage
 from .orchestrator.graph_engine import GraphOrchestrator
+from .orchestrator.memory import MemoryManager
+from .orchestrator.circuit_breaker import DriftDetector
 from .orchestrator.sop_runner import SOPRunner
 from .core.agent_factory import AgentFactory
 from .core.skill_registry import SkillRegistry
@@ -49,6 +51,10 @@ class Jig:
         provider: BaseModelProvider | None = None,
         config: ConfigManager | None = None,
         cache_responses: bool = False,
+        recovery: bool | Mapping[str, str] = False,
+        approval_steps: Iterable[str] = (),
+        memory: MemoryManager | None = None,
+        drift: DriftDetector | None = None,
     ) -> None:
         """使用显式的技能目录和默认模型，省略时自动查找技能并按任务路由模型。"""
         self._skills_dir = resolve_skills_dir(skills_dir)
@@ -71,6 +77,7 @@ class Jig:
             registry=self._registry, agent_factory=AgentFactory, provider=provider,
             skill_dir=str(self._skills_dir), default_model=default_model, config=config,
             cache_responses=cache_responses, offline=api_key == "",
+            recovery=recovery, approval_steps=approval_steps, memory=memory, drift=drift,
         )
 
     def list_agents(self) -> List[Dict[str, Any]]:
@@ -94,9 +101,12 @@ class Jig:
         """Build a runner sharing this application's providers and skill policy."""
         return self._dispatcher.create_runner(**options)
 
-    def graph(self) -> GraphOrchestrator:
+    def graph(self, *, max_concurrency: int = 1, enable_timeouts: bool = False) -> GraphOrchestrator:
         """Use explicit graph topology independently of a prompt's punctuation."""
-        return GraphOrchestrator(runner=self.create_runner())
+        if max_concurrency == 1 and not enable_timeouts:
+            return GraphOrchestrator(runner=self.create_runner())
+        return GraphOrchestrator(runner_factory=self.create_runner, max_concurrency=max_concurrency,
+                                 enable_timeouts=enable_timeouts)
 
     def run_skill(self, name: str, prompt: str, *, session_id: str | None = None) -> HandoverPackage:
         """Execute an explicitly selected skill's declared plan, including approval gates."""
@@ -107,6 +117,55 @@ class Jig:
             raise ValueError("A non-empty prompt is required")
         plan = skill.sop_definition or SOPNode(name=name, skill_ref=name)
         return self.create_runner().run(plan, {"user_request": prompt}, session_id=session_id)
+
+    def pending(self) -> dict[str, str]:
+        """List pending steps in the current local memory scope."""
+        return self.create_runner().hitl_status()
+
+    def decide(self, session_id: str, *, approve: bool, answer: str | None = None) -> DispatchResult:
+        """Resume the stored plan with a single-use decision or a human replacement answer."""
+        return self._dispatcher.decide(session_id, approve=approve, answer=answer)
+
+    def bind_tool(self, skill: str, name: str, handler: Callable, *, parameters: dict,
+                  description: str = "") -> None:
+        """Make a trusted host function available to one role's model requests."""
+        if not self._registry.get(skill):
+            raise KeyError(skill)
+        self._dispatcher.tools.bind(skill, name, handler, parameters, description)
+
+    def bind_mcp_tool(self, skill: str, name: str, endpoint: str, *, token: str | None = None) -> None:
+        """Discover the named MCP tool at a trusted endpoint, then pin it to one role."""
+        from .adapters.protocol_http import MCPHTTPClient
+
+        with MCPHTTPClient(endpoint, token=token) as remote:
+            remote.initialize()
+            spec = next((item for item in remote.list_tools() if item["name"] == name), None)
+        if not spec:
+            raise KeyError(name)
+
+        def invoke(**arguments):
+            with MCPHTTPClient(endpoint, token=token) as client:
+                client.initialize()
+                response = client.call_tool(name, arguments)
+                if response.get("isError"):
+                    raise RuntimeError("MCP tool returned an error")
+                return response.get("structuredContent") or response.get("content")
+
+        self.bind_tool(skill, name, invoke, parameters=spec["inputSchema"],
+                       description=spec.get("description", ""))
+
+    def register_peer(self, name: str, base_url: str, *, skill: str | None = None,
+                      token: str | None = None) -> None:
+        """Bind a remote A2A agent for explicit run_external calls."""
+        from .adapters.external_agent import A2AHTTPAdapter
+        self.register_adapter(name, A2AHTTPAdapter(base_url, skill=skill, token=token))
+
+    def bind_peer(self, skill: str, name: str) -> None:
+        """Route one specific role to a registered peer, including its normal handoff."""
+        from functools import partial
+        if not self._registry.get(skill):
+            raise KeyError(skill)
+        self._dispatcher.peer_routes[skill] = partial(self.run_external, name)
 
     def cache_report(self) -> dict:
         """Report local request counts and exact response hits for this instance."""

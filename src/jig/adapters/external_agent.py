@@ -26,6 +26,48 @@ class ExternalAgentAdapter:
         raise NotImplementedError
 
 
+class A2AHTTPAdapter(ExternalAgentAdapter):
+    """Bind MetaHarness to a discovered A2A agent without a local fallback."""
+
+    def __init__(self, base_url: str, skill: str | None = None, *,
+                 token: str | None = None, timeout: float = 30.0):
+        self._url = base_url
+        self._skill = skill
+        self._token = token
+        self._timeout = timeout
+        self._client = None
+
+    def start(self, config: Dict[str, Any] | None = None) -> None:
+        from .protocol_http import A2AHTTPClient
+        if self._client is not None:
+            return
+        client = A2AHTTPClient(self._url, token=self._token, timeout=self._timeout)
+        try:
+            client.discover()
+        except Exception:
+            client.close()
+            raise
+        self._client = client
+
+    def send(self, prompt: str) -> str:
+        if self._client is None:
+            raise AdapterUnavailableError("A2A adapter is not running")
+        result = self._client.send_message(prompt, self._skill)
+        message = result.get("message")
+        if not isinstance(message, dict) or message.get("role") != "ROLE_AGENT":
+            raise RuntimeError("Expected a direct A2A agent reply")
+        parts = message.get("parts", [])
+        text = "\n".join(p["text"] for p in parts if isinstance(p.get("text"), str))
+        if not text.strip():
+            raise RuntimeError("A2A agent returned no text")
+        return text
+
+    def stop(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
+
 class ClaudeCodeAdapter(ExternalAgentAdapter):
     """Compatibility adapter for an explicitly supplied synchronous sender."""
 

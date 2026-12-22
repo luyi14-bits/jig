@@ -1,15 +1,13 @@
 [package]
 name = "tree-sop-desktop"
-version = "0.2.0"
+version = "0.7.0"
 edition = "2021"
 license-file = "../../LICENSE"
 
 [dependencies]
 tauri = { version = "2", features = [] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
