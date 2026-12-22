@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { check, exact, record, snapshot } from './json.js';
+import { IsolatedRun, capabilities, launchOptions } from './isolation.js';
+import type { IsolationCapabilities, IsolationOptions, IsolationReport } from './types.js';
 import { Wire, encode } from './wire.js';
 import { JigError, type Action, type Agent, type Executed, type Grant, type Json, type McpAdapter,
   type Options, type Outcome, type Pending, type Review, type Routes, type State, type Tool } from './types.js';
@@ -76,7 +78,7 @@ export class Firewall {
       await host.#request({ op: 'init', roles, tools: [...host.#tools.keys()], grants,
         receipt_dir: receiptDir, capacity }, frame => {
         result(frame, 'ready', 'version');
-        protocol(frame.version === '0.11.0');
+        protocol(frame.version === '0.12.0');
       });
       return host;
     } catch (error) {
@@ -105,7 +107,7 @@ export class Firewall {
     return promise;
   }
 
-  async #request<T>(body: Frame, finish: Result<T>, dispatch?: Dispatch): Promise<T> {
+  async #request<T>(body: Frame, finish: Result<T>, dispatch?: Dispatch | IsolatedRun): Promise<T> {
     const header = { v: 1, seq: this.#seq + 1 };
     let line = encode({ ...header, ...body });
     this.#seq = header.seq;
@@ -113,7 +115,7 @@ export class Firewall {
     let executed: boolean | undefined;
     let output: Json = null;
     for (;;) {
-      const frame = await this.#wire.send(line);
+      const frame = await this.#wire.send(line, dispatch instanceof IsolatedRun ? dispatch.minTimeout : undefined);
       protocol(frame.v === header.v && frame.seq === header.seq);
       if (frame.event === 'error') {
         protocol(exact(frame, 'v', 'seq', 'event', 'code') && typeof frame.code === 'string'
@@ -124,7 +126,7 @@ export class Firewall {
         throw new JigError(frame.code);
       }
       if (frame.event === 'result') {
-        if (dispatch) {
+        if (dispatch && !(dispatch instanceof IsolatedRun)) {
           protocol(validated === true);
           if (dispatch.review) protocol(executed === undefined && frame.status === 'pending');
           else protocol(executed === true && frame.status === 'executed' && isDeepStrictEqual(frame.output, output));
@@ -132,21 +134,25 @@ export class Firewall {
         return finish(frame);
       }
 
+      if (dispatch instanceof IsolatedRun) {
+        protocol(frame.event === 'validate' && exact(frame, 'v', 'seq', 'event', 'action'));
+        const ok = await dispatch.validate(frame.action, action => this.#validate(action));
+        line = encode({ ...header, op: 'validated', ok });
+        continue;
+      }
+
       protocol(dispatch && exact(frame, 'v', 'seq', 'event', 'action')
         && isDeepStrictEqual(frame.action, dispatch.action));
-      const tool = this.#tools.get(dispatch.action.tool);
-      protocol(tool);
-      // A buffered callback can outlive its host. Only final replies may be
-      // consumed after an observed exit, never a request to enter user code.
-      check(this.#wire.available, 'unavailable');
       if (frame.event === 'validate') {
         protocol(validated === undefined);
-        try {
-          validated = await this.#inCallback.run(true, () => tool.validate(dispatch.action)) === true;
-        } catch { validated = false; }
+        validated = await this.#validate(dispatch.action);
         line = encode({ ...header, op: 'validated', ok: validated });
       } else {
         protocol(frame.event === 'execute' && !dispatch.review && validated === true && executed === undefined);
+        const tool = this.#tools.get(dispatch.action.tool);
+        protocol(tool);
+        // Never dispatch a buffered frame after an observed host exit.
+        check(this.#wire.available, 'unavailable');
         try {
           output = snapshot(await this.#inCallback.run(true, () => tool.execute(dispatch.action)));
           line = encode({ ...header, op: 'completed', ok: true, output });
@@ -157,6 +163,36 @@ export class Firewall {
         }
       }
     }
+  }
+
+  async #validate(action: Action): Promise<boolean> {
+    const tool = this.#tools.get(action.tool);
+    protocol(tool);
+    check(this.#wire.available, 'unavailable');
+    try {
+      return await this.#inCallback.run(true, () => tool.validate(action)) === true;
+    } catch { return false; }
+  }
+
+  /** Compiled backend support. An individual launch may still be denied. */
+  capabilities(): Promise<IsolationCapabilities> {
+    return this.#enqueue(() => this.#request({ op: 'capabilities' }, frame => {
+      result(frame, 'capabilities', 'backend', 'runtimes');
+      return capabilities(frame.backend, frame.runtimes);
+    }));
+  }
+
+  /** Submit a trusted launch manifest to Rust. No local process fallback. */
+  async runIsolated(options: IsolationOptions): Promise<IsolationReport> {
+    const body = launchOptions(options);
+    check(this.#roles.has(body.role), 'unknown_role');
+    return this.#enqueue(() => {
+      const run = new IsolatedRun(body.role, this.#revision, this.#grants, body.timeout_secs);
+      return this.#request(body, frame => {
+        result(frame, 'isolated', 'isolation', 'exit_code', 'requests', 'reviews');
+        return run.finish(frame, this.#reviews);
+      }, run);
+    });
   }
 
   bind(role: string): Agent {

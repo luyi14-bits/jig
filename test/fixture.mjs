@@ -8,7 +8,7 @@ for await (const line of input) {
   const { op, seq, action: submitted } = JSON.parse(line);
   const send = fields => process.stdout.write(JSON.stringify({ v: 1, seq, ...fields }) + '\n');
   if (op === 'init') {
-    send({ event: 'result', status: 'ready', version: scenario === 'version' ? '0.10.0' : '0.11.0' });
+    send({ event: 'result', status: 'ready', version: scenario === 'version' ? '0.10.0' : '0.12.0' });
   } else if (op === 'submit') {
     action = submitted;
     switch (scenario) {

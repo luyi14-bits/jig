@@ -41,6 +41,45 @@ export interface Review {
   readonly action: Action;
 }
 
+export type Runtime = 'node' | 'python';
+
+export interface IsolationCapabilities {
+  readonly backend: 'windows-lpac' | 'unsupported';
+  readonly runtimes: readonly Runtime[];
+}
+
+export interface IsolatedFile {
+  /** Absolute host path to an explicitly selected file. */
+  readonly source: string;
+  /** Relative destination under the guest working directory, using / separators. */
+  readonly target: string;
+}
+
+interface ScriptOptions {
+  readonly role: string;
+  /** Absolute path to the guest program. */
+  readonly script: string;
+  /** Script arguments only. Do not pass secrets. */
+  readonly args?: readonly string[];
+  readonly files?: readonly IsolatedFile[];
+  /** Wall-clock runtime, 1–600 seconds. Defaults to 10. */
+  readonly timeoutSecs?: number;
+}
+
+export type IsolationOptions = ScriptOptions & (
+  | { readonly runtime?: 'node'; readonly executable?: string }
+  | { readonly runtime: 'python'; readonly executable: string }
+);
+
+export interface IsolationReport {
+  readonly isolation: 'windows-lpac';
+  readonly exitCode: number;
+  /** Includes malformed and denied guest requests. */
+  readonly requests: number;
+  /** Only newly queued proposals. Even allow grants require operator approval. */
+  readonly reviews: readonly Review[];
+}
+
 export type Executed = { status: 'executed'; output: Json };
 export type Pending = { status: 'pending'; ticket: string };
 export type Outcome = Pending | Executed;

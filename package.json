@@ -1,6 +1,6 @@
 {
   "name": "@jig-firewall/sdk",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Role-bound pre-execution tool authorization for Node.js, backed by the Jig Rust host",
   "type": "module",
   "exports": {
@@ -16,7 +16,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/sdk.test.mjs test/wire.test.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs test/wire.test.mjs test/isolation-wire.test.mjs test/isolation.test.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {

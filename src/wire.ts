@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { JigError } from './types.js';
@@ -59,6 +60,8 @@ export class Wire {
     if (process.platform === 'win32') {
       check(/^(?:[a-z]:[\\/]|\\\\)/i.test(path) && /\.exe$/i.test(path), 'unavailable');
       env.SystemRoot = process.env.SystemRoot;
+      // The trusted host stages the image here. It builds a separate guest environment.
+      env.TEMP = env.TMP = tmpdir();
     }
     try {
       this.#child = spawn(path, [], { windowsHide: true, shell: false, env, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -107,9 +110,9 @@ export class Wire {
     }
   }
 
-  async send(line: string): Promise<Frame> {
+  async send(line: string, minTimeout = 0): Promise<Frame> {
     if (this.#error) throw this.#error;
-    const timer = setTimeout(() => this.stop(), this.timeout);
+    const timer = setTimeout(() => this.stop(), Math.max(this.timeout, minTimeout));
     try {
       return await new Promise<Frame>((resolve, reject) => {
         this.#reader = { resolve, reject };
